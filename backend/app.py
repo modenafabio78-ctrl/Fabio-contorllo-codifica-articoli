@@ -1,0 +1,657 @@
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from backend.demo_data import generate_demo_company_pairs
+from backend.excel_exporter import build_export_workbook
+from backend.excel_parser import parse_company_pair
+from backend.unified_table import build_unified_table
+from backend.models import (
+    AITestRequest,
+    AnalysisConfig,
+    BulkDecisionRequest,
+    ClusterDecisionRequest,
+    CompanyUpdateRequest,
+    LocalAIConfig,
+    MaterialRecord,
+    PortableImportRequest,
+    PortableSelfTestRequest,
+    PortableSetupRequest,
+    PortableStartRequest,
+    PriorityOrderRequest,
+)
+from backend.state import AppState
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+
+app = FastAPI(
+    title="Controllo Codifica Articoli SAP",
+    description="Software 100% locale per deduplicazione anagrafiche articoli SAP multi-azienda con IA locale.",
+    version="1.0.0",
+)
+
+state = AppState()
+
+
+@app.get("/")
+async def serve_index() -> FileResponse:
+    return FileResponse(FRONTEND_DIR / "index.html")
+
+
+if FRONTEND_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+# =============================================================================
+# STATUS & OVERVIEW
+# =============================================================================
+@app.get("/api/overview")
+async def get_overview() -> dict[str, Any]:
+    return {
+        "companies": sorted(state.companies.values(), key=lambda c: c.priority),
+        "summary": state.get_dashboard_summary(),
+        "facets": state.get_catalog_facets(),
+        "priority_order": state.priority_order,
+        "last_config": state.last_config.model_dump(),
+        "progress": state.progress,
+    }
+
+
+# =============================================================================
+# COMPANIES & EXCEL UPLOAD
+# =============================================================================
+@app.post("/api/companies")
+async def upload_company_pair(
+    name: str = Form(...),
+    prefix: str = Form(""),
+    priority: Optional[int] = Form(None),
+    include_orphans: bool = Form(True),
+    anagrafica_file: Optional[UploadFile] = File(None),
+    info_file: Optional[UploadFile] = File(None),
+) -> dict[str, Any]:
+    if anagrafica_file is None and info_file is None:
+        raise HTTPException(status_code=400, detail="Carica almeno il file Anagrafica Materiali (o Record Info Acquisti).")
+
+    anag_bytes = await anagrafica_file.read() if anagrafica_file else None
+    info_bytes = await info_file.read() if info_file else None
+    anag_name = anagrafica_file.filename if anagrafica_file else ""
+    info_name = info_file.filename if info_file else ""
+
+    comp_id = state.new_company_id()
+    next_prio = priority if priority is not None else (len(state.companies) + 1)
+
+    try:
+        summary, materials = parse_company_pair(
+            company_id=comp_id,
+            company_name=name.strip(),
+            company_prefix=prefix.strip(),
+            priority=next_prio,
+            anagrafica_bytes=anag_bytes,
+            anagrafica_filename=anag_name or "",
+            info_bytes=info_bytes,
+            info_filename=info_name or "",
+            known_prefixes=state.priority_order,
+            domain_engine=state.domain_engine,
+            include_orphans=include_orphans,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Errore lettura file Excel: {exc}") from exc
+
+    state.add_company(summary, materials)
+    return {
+        "company": summary.model_dump(),
+        "overview": await get_overview(),
+    }
+
+
+@app.patch("/api/companies/{company_id}")
+async def update_company(company_id: str, req: CompanyUpdateRequest) -> dict[str, Any]:
+    comp = state.companies.get(company_id)
+    if not comp:
+        raise HTTPException(status_code=404, detail="Azienda non trovata.")
+    if req.name is not None and req.name.strip():
+        comp.name = req.name.strip()
+        for m in state.company_materials.get(company_id, []):
+            m.company_name = comp.name
+    if req.prefix is not None:
+        comp.prefix = req.prefix.strip()
+        for m in state.company_materials.get(company_id, []):
+            m.company_prefix = comp.prefix
+        if comp.prefix and comp.prefix.upper() not in [p.upper() for p in state.priority_order]:
+            state.priority_order.append(comp.prefix)
+    if req.priority is not None:
+        comp.priority = req.priority
+    state.re_elect_all_masters(respect_manual=True)
+    return {"company": comp.model_dump(), "overview": await get_overview()}
+
+
+@app.delete("/api/companies/{company_id}")
+async def delete_company(company_id: str) -> dict[str, Any]:
+    if not state.remove_company(company_id):
+        raise HTTPException(status_code=404, detail="Azienda non trovata.")
+    return {"ok": True, "overview": await get_overview()}
+
+
+@app.post("/api/companies/load-demo")
+async def load_demo_dataset() -> dict[str, Any]:
+    state.clear_all()
+    demo_pairs = generate_demo_company_pairs()
+    for pair in demo_pairs:
+        comp_id = state.new_company_id()
+        summary, materials = parse_company_pair(
+            company_id=comp_id,
+            company_name=pair["name"],
+            company_prefix=pair["prefix"],
+            priority=pair["priority"],
+            anagrafica_bytes=pair["anag_bytes"],
+            anagrafica_filename=pair["anag_name"],
+            info_bytes=pair["info_bytes"],
+            info_filename=pair["info_name"],
+            known_prefixes=state.priority_order,
+            domain_engine=state.domain_engine,
+            include_orphans=True,
+        )
+        state.add_company(summary, materials)
+    return {"ok": True, "overview": await get_overview()}
+
+
+@app.post("/api/reset")
+async def reset_session() -> dict[str, Any]:
+    state.clear_all()
+    return {"ok": True, "overview": await get_overview()}
+
+
+@app.put("/api/priority-order")
+async def set_priority_order(req: PriorityOrderRequest) -> dict[str, Any]:
+    cleaned = [p.strip() for p in req.priority_order if p and p.strip()]
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Inserisci almeno un prefisso nell'ordine di priorità.")
+    state.priority_order = cleaned
+    state.last_config.priority_order = list(cleaned)
+    state.re_elect_all_masters(respect_manual=True)
+    return {"priority_order": state.priority_order, "overview": await get_overview()}
+
+
+# =============================================================================
+# MATERIALS EXPLORER
+# =============================================================================
+@app.get("/api/materials")
+async def list_materials(
+    company_id: Optional[str] = None,
+    category_id: Optional[str] = None,
+    gruppo_merci: Optional[str] = None,
+    standard: Optional[str] = None,
+    q: Optional[str] = None,
+    limit: int = 200,
+    offset: int = 0,
+) -> dict[str, Any]:
+    mats = state.all_materials()
+    if company_id:
+        mats = [m for m in mats if m.company_id == company_id]
+    if category_id:
+        mats = [m for m in mats if m.attributes.category_id == category_id]
+    if gruppo_merci:
+        mats = [m for m in mats if m.gruppo_merci.upper() == gruppo_merci.upper()]
+    if standard:
+        mats = [m for m in mats if standard.upper() in m.attributes.standards]
+    if q:
+        ql = q.strip().lower()
+        mats = [
+            m for m in mats
+            if ql in m.materiale.lower()
+            or ql in m.descr_materiale.lower()
+            or any(ql in r.codice_mat_fornitore_raw.lower() or ql in r.fornitore_name.lower() for r in m.info_records)
+        ]
+
+    total = len(mats)
+    page = mats[offset : offset + limit]
+    return {
+        "total": total,
+        "items": [
+            {
+                "uid": m.uid,
+                "company_id": m.company_id,
+                "company_name": m.company_name,
+                "prefix": m.company_prefix or m.detected_prefix,
+                "materiale": m.materiale,
+                "descr_materiale": m.descr_materiale,
+                "gruppo_merci": m.gruppo_merci,
+                "um_base": m.um_base,
+                "prezzo": m.prezzo,
+                "divisa": m.divisa,
+                "has_anagrafica": m.has_anagrafica,
+                "attributes": m.attributes.model_dump(),
+                "info_records": [
+                    {
+                        "fornitore_code": r.fornitore_code,
+                        "fornitore_name": r.fornitore_name,
+                        "codice_mat_fornitore_raw": r.codice_mat_fornitore_raw,
+                        "prezzo_netto_ordine": r.prezzo_netto_ordine,
+                        "divisa": r.divisa,
+                    }
+                    for r in m.info_records
+                ],
+            }
+            for m in page
+        ],
+    }
+
+
+# =============================================================================
+# ANALYSIS & LOCAL AI
+# =============================================================================
+@app.post("/api/ai/test")
+async def test_local_ai(req: AITestRequest) -> dict[str, Any]:
+    try:
+        return await state.ai_client.test_connection(
+            provider=req.provider,
+            base_url=req.base_url,
+            strict_local_only=req.strict_local_only,
+        )
+    except ValueError as exc:
+        return {"ok": False, "models": [], "message": str(exc)}
+
+
+@app.post("/api/analyze")
+async def run_analysis(config: AnalysisConfig) -> dict[str, Any]:
+    mats = state.all_materials()
+    if not mats:
+        raise HTTPException(status_code=400, detail="Nessun articolo caricato. Carica almeno un'azienda o il dataset demo.")
+
+    if config.priority_order:
+        state.priority_order = [p.strip() for p in config.priority_order if p and p.strip()]
+    else:
+        config.priority_order = list(state.priority_order)
+
+    state.last_config = config
+    state.progress = {"running": True, "message": "Avvio analisi...", "current": 0, "total": 100}
+
+    def on_progress(msg: str, cur: int, tot: int) -> None:
+        state.progress = {"running": True, "message": msg, "current": cur, "total": tot}
+
+    try:
+        clusters, stats = await state.dedup_engine.analyze(
+            materials=mats,
+            companies=list(state.companies.values()),
+            config=config,
+            progress_cb=on_progress,
+        )
+        state.clusters = clusters
+        state.last_stats = stats
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        state.progress = {"running": False, "message": "Completato", "current": 100, "total": 100}
+
+    return {
+        "summary": state.get_dashboard_summary(),
+        "stats": stats,
+        "clusters": _serialize_clusters(state.clusters),
+    }
+
+
+def _serialize_clusters(clusters: list[DuplicateCluster]) -> list[dict[str, Any]]:
+    mats = state.materials_by_uid()
+    out: list[dict[str, Any]] = []
+    for cl in clusters:
+        members_data = []
+        for uid in cl.member_uids:
+            m = mats.get(uid)
+            if not m:
+                continue
+            members_data.append({
+                "uid": m.uid,
+                "is_master": m.uid == cl.master_uid,
+                "company_id": m.company_id,
+                "company_name": m.company_name,
+                "prefix": m.company_prefix or m.detected_prefix,
+                "materiale": m.materiale,
+                "descr_materiale": m.descr_materiale,
+                "gruppo_merci": m.gruppo_merci,
+                "um_base": m.um_base,
+                "prezzo": m.prezzo,
+                "divisa": m.divisa,
+                "has_anagrafica": m.has_anagrafica,
+                "attributes": m.attributes.model_dump(),
+                "info_records": [
+                    {
+                        "fornitore_code": r.fornitore_code,
+                        "fornitore_name": r.fornitore_name,
+                        "codice_mat_fornitore_raw": r.codice_mat_fornitore_raw,
+                        "prezzo_netto_ordine": r.prezzo_netto_ordine,
+                        "divisa": r.divisa,
+                    }
+                    for r in m.info_records
+                ],
+            })
+        out.append({
+            **cl.model_dump(),
+            "members": members_data,
+        })
+    return out
+
+
+@app.get("/api/clusters")
+async def get_clusters(
+    status: Optional[str] = None,
+    match_level: Optional[str] = None,
+    category_id: Optional[str] = None,
+    q: Optional[str] = None,
+) -> dict[str, Any]:
+    filtered = list(state.clusters)
+    if status and status != "all":
+        if status == "approved_all":
+            filtered = [c for c in filtered if c.status in ("approved", "auto_approved")]
+        else:
+            filtered = [c for c in filtered if c.status == status]
+    if match_level and match_level != "all":
+        filtered = [c for c in filtered if c.match_level == match_level]
+    if category_id and category_id != "all":
+        filtered = [c for c in filtered if c.category_id == category_id]
+
+    serialized = _serialize_clusters(filtered)
+    if q and q.strip():
+        ql = q.strip().lower()
+        serialized = [
+            c for c in serialized
+            if ql in c["cluster_id"].lower()
+            or ql in c["summary_reason"].lower()
+            or any(
+                ql in m["materiale"].lower()
+                or ql in m["descr_materiale"].lower()
+                or ql in m["company_name"].lower()
+                for m in c["members"]
+            )
+        ]
+
+    return {
+        "total": len(serialized),
+        "summary": state.get_dashboard_summary(),
+        "clusters": serialized,
+    }
+
+
+@app.patch("/api/clusters/{cluster_id}")
+async def update_cluster_decision(cluster_id: str, req: ClusterDecisionRequest) -> dict[str, Any]:
+    cl = next((c for c in state.clusters if c.cluster_id == cluster_id), None)
+    if not cl:
+        raise HTTPException(status_code=404, detail="Cluster non trovato.")
+
+    if req.remove_member_uid:
+        if req.remove_member_uid in cl.member_uids:
+            cl.member_uids = [u for u in cl.member_uids if u != req.remove_member_uid]
+            if len(cl.member_uids) < 2:
+                state.clusters = [c for c in state.clusters if c.cluster_id != cluster_id]
+                return {"removed": True, "summary": state.get_dashboard_summary()}
+            if cl.master_uid == req.remove_member_uid:
+                cl.manual_master_override = False
+                state.re_elect_all_masters(respect_manual=True)
+
+    if req.master_uid:
+        if req.master_uid not in cl.member_uids:
+            raise HTTPException(status_code=400, detail="Il codice Master selezionato non appartiene al cluster.")
+        cl.master_uid = req.master_uid
+        cl.manual_master_override = True
+
+    if req.status:
+        cl.status = req.status
+
+    return {
+        "cluster": _serialize_clusters([cl])[0],
+        "summary": state.get_dashboard_summary(),
+    }
+
+
+@app.post("/api/clusters/{cluster_id}/verify-ai")
+async def verify_single_cluster_ai(cluster_id: str, ai_config: LocalAIConfig) -> dict[str, Any]:
+    cl = next((c for c in state.clusters if c.cluster_id == cluster_id), None)
+    if not cl:
+        raise HTTPException(status_code=404, detail="Cluster non trovato.")
+    try:
+        updated = await state.dedup_engine.verify_cluster_with_ai(
+            cluster=cl,
+            materials_by_uid=state.materials_by_uid(),
+            ai_config=ai_config,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Errore verifica IA Locale: {exc}") from exc
+    return {
+        "cluster": _serialize_clusters([updated])[0],
+        "summary": state.get_dashboard_summary(),
+    }
+
+
+@app.post("/api/clusters/bulk-decision")
+async def bulk_decision(req: BulkDecisionRequest) -> dict[str, Any]:
+    changed = 0
+    for cl in state.clusters:
+        if req.action == "approve_math":
+            if cl.match_level == "math_certainty" and cl.status == "pending_review":
+                cl.status = "approved"
+                changed += 1
+        elif req.action == "approve_high_confidence":
+            if cl.status == "pending_review" and cl.confidence >= req.min_confidence:
+                cl.status = "approved"
+                changed += 1
+        elif req.action == "approve_ai_confirmed":
+            if cl.status == "pending_review" and cl.match_level == "ai_confirmed":
+                cl.status = "approved"
+                changed += 1
+        elif req.action == "reset_pending":
+            if cl.status in ("approved", "rejected"):
+                cl.status = "pending_review"
+                changed += 1
+    return {
+        "changed": changed,
+        "summary": state.get_dashboard_summary(),
+    }
+
+
+# =============================================================================
+# DICTIONARY MANAGEMENT
+# =============================================================================
+@app.get("/api/dictionary")
+async def get_dictionary() -> dict[str, Any]:
+    return state.domain_engine.dictionary
+
+
+@app.put("/api/dictionary")
+async def update_dictionary(payload: dict[str, Any]) -> dict[str, Any]:
+    if "abbreviations" not in payload or not isinstance(payload["abbreviations"], dict):
+        raise HTTPException(status_code=400, detail="Campo 'abbreviations' non valido.")
+    saved = state.domain_engine.save_dictionary(payload)
+    state.re_extract_all_attributes()
+    return {"ok": True, "dictionary": saved, "facets": state.get_catalog_facets()}
+
+
+# =============================================================================
+# UNIFIED TABLE (STEP 4 — SEMAFORO VERDE/ARANCIO/ROSSO + CLONI AFFIANCATI)
+# =============================================================================
+@app.get("/api/unified-table")
+async def get_unified_table(
+    traffic_light: Optional[str] = None,
+    prefix: Optional[str] = None,
+    category_id: Optional[str] = None,
+    standard: Optional[str] = None,
+    gruppo_merci: Optional[str] = None,
+    q: Optional[str] = None,
+) -> dict[str, Any]:
+    mats = state.all_materials()
+    unified = build_unified_table(
+        companies=list(state.companies.values()),
+        materials=mats,
+        clusters=state.clusters,
+        priority_order=state.priority_order,
+    )
+    rows = unified["rows"]
+
+    if traffic_light and traffic_light != "all":
+        rows = [r for r in rows if r["traffic_light"] == traffic_light]
+    if prefix and prefix != "all":
+        rows = [r for r in rows if r["prefix"].upper() == prefix.strip().upper()]
+    if category_id and category_id != "all":
+        rows = [r for r in rows if r["category_id"] == category_id]
+    if standard and standard != "all":
+        st_u = standard.strip().upper()
+        rows = [r for r in rows if st_u in [s.strip().upper() for s in r["standards"].split(",") if s.strip()]]
+    if gruppo_merci and gruppo_merci != "all":
+        rows = [r for r in rows if r["gruppo_merci"].upper() == gruppo_merci.strip().upper()]
+    if q and q.strip():
+        ql = q.strip().lower()
+        rows = [
+            r for r in rows
+            if ql in r["materiale"].lower()
+            or ql in r["descr_materiale"].lower()
+            or ql in r["company_name"].lower()
+            or ql in r["fornitori"].lower()
+            or ql in r["codici_mat_fornitore"].lower()
+            or any(
+                ql in cl["materiale"].lower()
+                or ql in cl["descr_materiale"].lower()
+                or ql in cl["company_name"].lower()
+                for cl in r["clones"]
+            )
+        ]
+
+    return {
+        "priority_order": unified["priority_order"],
+        "counts": unified["counts"],
+        "total_unfiltered": unified["total_rows"],
+        "total_filtered": len(rows),
+        "max_clones": max((len(r["clones"]) for r in rows), default=0),
+        "rows": rows,
+        "facets": state.get_catalog_facets(),
+        "prefixes": list(dict.fromkeys(r["prefix"] for r in unified["rows"] if r["prefix"])),
+    }
+
+
+# =============================================================================
+# EXCEL EXPORT
+# =============================================================================
+@app.get("/api/export/excel")
+async def export_excel() -> Response:
+    mats = state.all_materials()
+    if not mats:
+        raise HTTPException(status_code=400, detail="Nessun dato da esportare.")
+    xlsx_bytes = build_export_workbook(
+        companies=list(state.companies.values()),
+        materials=mats,
+        clusters=state.clusters,
+        priority_order=state.priority_order,
+    )
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="Bonifica_Codifica_Articoli_SAP.xlsx"'},
+    )
+
+
+# =============================================================================
+# PORTABLE LOCAL AI WIZARD (100% PORTABLE, ZERO ADMIN INSTALL)
+# =============================================================================
+@app.get("/api/portable-ai/status")
+async def portable_ai_status() -> dict[str, Any]:
+    return await state.portable_ai.get_status()
+
+
+@app.post("/api/portable-ai/setup")
+async def portable_ai_setup(req: PortableSetupRequest) -> dict[str, Any]:
+    try:
+        dl = state.portable_ai.start_portable_setup(
+            model_id=req.model_id,
+            download_engine=req.download_engine,
+            download_model=req.download_model,
+        )
+        return {"ok": True, "download": dl}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/portable-ai/cancel-download")
+async def portable_ai_cancel_download() -> dict[str, Any]:
+    state.portable_ai.cancel_download()
+    return {"ok": True}
+
+
+@app.post("/api/portable-ai/import-local")
+async def portable_ai_import_local(req: PortableImportRequest) -> dict[str, Any]:
+    try:
+        res = state.portable_ai.import_local_file(source_path_str=req.source_path, kind=req.kind)
+        return {**res, "status": await state.portable_ai.get_status()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Errore importazione file: {exc}") from exc
+
+
+@app.post("/api/portable-ai/start")
+async def portable_ai_start(req: PortableStartRequest) -> dict[str, Any]:
+    try:
+        status = await state.portable_ai.start_server(model_filename=req.model_filename)
+        return {"ok": True, "status": status}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/portable-ai/stop")
+async def portable_ai_stop() -> dict[str, Any]:
+    state.portable_ai.stop_server()
+    return {"ok": True, "status": await state.portable_ai.get_status()}
+
+
+@app.post("/api/portable-ai/self-test")
+async def portable_ai_self_test(req: PortableSelfTestRequest) -> dict[str, Any]:
+    """Esegue un test tecnico guidato su una coppia reale di raccorderia Clamp DN50 vs 2\"."""
+    mat_a = MaterialRecord(
+        uid="test::A",
+        company_id="testA",
+        company_name="Azienda A.",
+        company_prefix="A.",
+        materiale="A.100055000010",
+        descr_materiale="RACCORDO PORTAGOMMA CLAMP DN50 AISI 316L",
+        gruppo_merci="R010",
+        um_base="PZ",
+        attributes=state.domain_engine.extract_attributes("RACCORDO PORTAGOMMA CLAMP DN50 AISI 316L", "R010"),
+    )
+    mat_b = MaterialRecord(
+        uid="test::11",
+        company_id="test11",
+        company_name="Azienda 11",
+        company_prefix="11",
+        materiale="11100055000088",
+        descr_materiale='PORTAG. TRI-CLAMP 2" 1.4404',
+        gruppo_merci="R010",
+        um_base="PZ",
+        attributes=state.domain_engine.extract_attributes('PORTAG. TRI-CLAMP 2" 1.4404', "R010"),
+    )
+    ai_cfg = LocalAIConfig(
+        enabled=True,
+        provider=req.provider,
+        base_url=req.base_url,
+        model=req.model or state.portable_ai.active_model_filename or "local-model",
+        strict_local_only=req.strict_local_only,
+        temperature=0.0,
+        timeout_seconds=90,
+    )
+    t0 = time.monotonic()
+    try:
+        verdict = await state.ai_client.evaluate_pair(mat_a, mat_b, ai_cfg)
+        elapsed = round(time.monotonic() - t0, 2)
+        return {
+            "ok": True,
+            "elapsed_seconds": elapsed,
+            "sample_a": mat_a.descr_materiale,
+            "sample_b": mat_b.descr_materiale,
+            "verdict": verdict,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Test IA locale fallito: {exc}") from exc
+

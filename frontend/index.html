@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Controllo Codifica Articoli SAP — Deduplicazione Locale</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%231d4ed8'><rect x='2' y='2' width='8' height='8' rx='2'/><rect x='14' y='2' width='8' height='8' rx='2'/><rect x='14' y='14' width='8' height='8' rx='2'/></svg>" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="14" y="14" width="7" height="7" rx="1.5"/>
+            <path d="M6.5 10v5a2 2 0 0 0 2 2H14"/>
+          </svg>
+        </div>
+        <div>
+          <h1>Controllo Codifica Articoli</h1>
+          <p class="brand-sub">Bonifica multi-azienda SAP • Raccorderia Clamp, DIN &amp; GAS</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span class="privacy-pill" title="Tutti i file Excel e l'IA girano solo sul tuo computer o LAN aziendale">
+          <span class="dot-green"></span> 100% Locale &amp; Privato
+        </span>
+        <button id="btnExportHeader" class="btn btn-primary" disabled>
+          Esporta Excel (.xlsx)
+        </button>
+      </div>
+    </div>
+
+    <nav class="step-nav" role="tablist">
+      <button class="tab-btn active" data-tab="companies" role="tab">
+        <span class="step-num">1</span> Aziende &amp; Priorità
+        <span class="tab-badge" id="badgeCompanies">0</span>
+      </button>
+      <button class="tab-btn" data-tab="engine" role="tab">
+        <span class="step-num">2</span> Motore &amp; IA Locale
+      </button>
+      <button class="tab-btn" data-tab="review" role="tab">
+        <span class="step-num">3</span> Revisione Doppioni
+        <span class="tab-badge" id="badgeClusters">0</span>
+      </button>
+      <button class="tab-btn" data-tab="unified" role="tab">
+        <span class="step-num">4</span> Tabella Unificata &amp; Export
+        <span class="tab-badge" id="badgeUnified">0</span>
+      </button>
+      <button class="tab-btn" data-tab="dictionary" role="tab">
+        <span class="step-num">5</span> Dizionario Tecnico
+      </button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <!-- Toast Notification -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- KPI Strip (visibile appena ci sono dati) -->
+    <section id="kpiStrip" class="kpi-grid hidden">
+      <div class="kpi-card">
+        <div class="kpi-label">Aziende Caricate</div>
+        <div class="kpi-value" id="kpiCompanies">0</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Articoli Totali</div>
+        <div class="kpi-value" id="kpiTotal">0</div>
+      </div>
+      <div class="kpi-card kpi-emerald">
+        <div class="kpi-label">Articoli Unici Finali</div>
+        <div class="kpi-value" id="kpiUnique">0</div>
+      </div>
+      <div class="kpi-card kpi-crimson">
+        <div class="kpi-label">Doppioni da Eliminare</div>
+        <div class="kpi-value" id="kpiElim">0</div>
+      </div>
+      <div class="kpi-card kpi-amber">
+        <div class="kpi-label">Cluster da Verificare</div>
+        <div class="kpi-value" id="kpiPending">0</div>
+      </div>
+    </section>
+
+    <!-- =============================================================== -->
+    <!-- TAB 1: AZIENDE & PRIORITÀ                                       -->
+    <!-- =============================================================== -->
+    <section id="tab-companies" class="tab-panel active">
+      <div class="grid-two">
+        <!-- Form caricamento coppia Excel -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Carica coppia di fogli Excel Azienda</h2>
+              <p class="muted">Chiave primaria: colonna <code>Materiale</code>. Carica Anagrafica (MM60) + Record Info Acquisti (ME1M).</p>
+            </div>
+          </div>
+
+          <form id="uploadForm" class="form-stack">
+            <div class="form-row-2">
+              <div class="field">
+                <label for="inpCompanyName">Nome Azienda *</label>
+                <input id="inpCompanyName" type="text" placeholder="es. Azienda A. / Stabilimento IT73" required />
+              </div>
+              <div class="field">
+                <label for="inpCompanyPrefix">Prefisso codice Materiale</label>
+                <input id="inpCompanyPrefix" type="text" placeholder="Auto (es. A., 11, I, W)" />
+                <span class="help">Se vuoto viene rilevato automaticamente dai codici.</span>
+              </div>
+            </div>
+
+            <div class="file-drop-row">
+              <div class="field">
+                <label for="inpAnagFile">File 1 — Anagrafica Materiali (tipo Cartel1.xlsx)</label>
+                <input id="inpAnagFile" type="file" accept=".xlsx,.xlsm" />
+              </div>
+              <div class="field">
+                <label for="inpInfoFile">File 2 — Record Info Acquisti (tipo Cartel_2.xlsx)</label>
+                <input id="inpInfoFile" type="file" accept=".xlsx,.xlsm" />
+              </div>
+            </div>
+
+            <label class="checkbox-inline">
+              <input id="chkIncludeOrphans" type="checkbox" checked />
+              Includi anche articoli presenti solo nei Record Info Acquisti (recuperando la descrizione da <code>Materiale/gruppo merci</code>)
+            </label>
+
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary" id="btnUpload">
+                + Aggiungi Azienda
+              </button>
+              <button type="button" class="btn btn-secondary" id="btnLoadDemo">
+                Carica Dataset Demo (A., 11, I, W)
+              </button>
+              <button type="button" class="btn btn-ghost-danger" id="btnResetAll">
+                Svuota Sessione
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Ordine di priorità prefissi -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Ordine di Priorità Prefissi (Master)</h2>
+              <p class="muted">In caso di doppioni, viene mantenuto il codice con priorità più alta (da sinistra a destra).</p>
+            </div>
+          </div>
+
+          <div id="priorityList" class="priority-chips"></div>
+
+          <div class="priority-add-row">
+            <input id="inpNewPrefix" type="text" placeholder="Nuovo prefisso (es. B., 22, M)" />
+            <button type="button" id="btnAddPrefix" class="btn btn-secondary">+ Aggiungi Prefisso</button>
+          </div>
+          <p class="help">Usa le frecce ◀ ▶ per cambiare l'ordine di precedenza. Predefinito: <strong>A. → 11 → I → W</strong>.</p>
+
+          <hr class="divider" />
+
+          <h3 class="mini-title">Riepilogo Categorie Rilevate</h3>
+          <div id="categoryFacets" class="facets-wrap">
+            <span class="muted">Carica almeno una coppia di file Excel per vedere la distribuzione per categoria.</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Elenco aziende caricate -->
+      <div class="card mt-16">
+        <div class="card-header">
+          <h2>Aziende Caricate nella Sessione</h2>
+          <button type="button" id="btnGoToEngine" class="btn btn-primary hidden">
+            Vai a Motore &amp; Analisi →
+          </button>
+        </div>
+        <div id="companiesContainer">
+          <div class="empty-state">
+            Nessuna azienda caricata. Carica le tue coppie di file Excel sopra oppure clicca <strong>"Carica Dataset Demo (A., 11, I, W)"</strong> per provare subito il software.
+          </div>
+        </div>
+      </div>
+
+      <!-- Anteprima catalogo articoli caricati -->
+      <div id="catalogPreviewCard" class="card mt-16 hidden">
+        <div class="card-header">
+          <div>
+            <h2>Anteprima Catalogo Caricato</h2>
+            <p class="muted">Verifica l'estrazione automatica di categoria, standard (Clamp/DIN/GAS), DN, lega e fornitori.</p>
+          </div>
+          <div class="filter-inline">
+            <select id="catPreviewFilter">
+              <option value="">Tutte le categorie</option>
+            </select>
+            <input id="catPreviewSearch" type="search" placeholder="Cerca codice, descrizione, fornitore..." />
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Azienda</th>
+                <th>Materiale</th>
+                <th>Descrizione</th>
+                <th>Categoria &amp; Attributi Estratti</th>
+                <th>Gruppo Merci</th>
+                <th>Fornitore / Cod. Mat. Fornitore</th>
+              </tr>
+            </thead>
+            <tbody id="catalogTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- =============================================================== -->
+    <!-- TAB 2: MOTORE DI RICERCA CLONI & IA LOCALE                      -->
+    <!-- =============================================================== -->
+    <section id="tab-engine" class="tab-panel">
+      <div class="grid-two">
+        <!-- Regole & Filtri -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Regole di Rilevamento Cloni &amp; Filtri</h2>
+              <p class="muted">Combina certezza matematica da Record Info Acquisti e motore tecnico per raccorderia.</p>
+            </div>
+          </div>
+
+          <div class="form-stack">
+            <label class="rule-box rule-math">
+              <input id="cfgMathSupplier" type="checkbox" checked />
+              <div>
+                <strong>Livello 1 — Certezza Matematica (100%)</strong>
+                <p>Stesso <code>Fornitore</code> + stesso <code>Codice mat. fornitore</code>. Non attiva falsi positivi se il fornitore è diverso.</p>
+              </div>
+            </label>
+
+            <label class="checkbox-inline ml-24">
+              <input id="cfgAutoApproveMath" type="checkbox" checked />
+              Auto-approva automaticamente le certezze matematiche (100%)
+            </label>
+
+            <label class="rule-box">
+              <input id="cfgSameCodeNoPrefix" type="checkbox" />
+              <div>
+                <strong>Livello 1b — Stesso codice Materiale al netto del prefisso</strong>
+                <p>Es. <code>A.100055000002</code> e <code>I1000550000002</code> (con controllo anti-conflitti su descrizione).</p>
+              </div>
+            </label>
+
+            <label class="rule-box">
+              <input id="cfgTechnicalMatch" type="checkbox" checked />
+              <div>
+                <strong>Livello 2 — Motore Tecnico/Semantico Locale (Clamp / DIN / GAS)</strong>
+                <p>Espande abbreviazioni umane (<code>RACC.</code>, <code>TC</code>, <code>PORTAG.</code>, <code>GUARN.</code>), sinonimi (<code>TEFLON=PTFE</code>, <code>1.4404=316L</code>), conversioni (<code>2"=DN50</code>, <code>LT=L</code>) e blocca i falsi positivi (es. <code>8 LT ≠ 5 LT</code>, <code>304 ≠ 316L</code>, <code>EPDM ≠ PTFE</code>, <code>CLAMP ≠ DIN</code>).</p>
+              </div>
+            </label>
+
+            <div class="field">
+              <label for="cfgThreshold">
+                Soglia minima similarità tecnica: <strong id="lblThreshold">72%</strong>
+              </label>
+              <input id="cfgThreshold" type="range" min="55" max="95" value="72" />
+              <span class="help">Valore consigliato: 70–78%. Più è bassa, più candidati verranno proposti per la verifica IA/umana.</span>
+            </div>
+
+            <label class="checkbox-inline">
+              <input id="cfgWithinSameCompany" type="checkbox" checked />
+              Cerca doppioni anche all'interno della stessa azienda
+            </label>
+
+            <hr class="divider" />
+
+            <div class="field">
+              <label>Filtra per Categoria Tecnica (lascia vuoto per analizzare tutte)</label>
+              <div id="engineCategoryCheckboxes" class="chip-checkbox-group"></div>
+            </div>
+
+            <div class="field">
+              <label>Filtra per Gruppo Merci SAP (opzionale)</label>
+              <div id="engineGmCheckboxes" class="chip-checkbox-group"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Configurazione IA Locale -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>IA Locale 100% Portable (Zero Installazioni)</h2>
+              <p class="muted">L'IA valuta abbreviazioni umane e sinonimi tecnici sul tuo PC senza mai inviare dati sul web.</p>
+            </div>
+            <button type="button" id="btnOpenAiWizard" class="btn btn-ai">
+              ★ Wizard IA Locale Portable
+            </button>
+          </div>
+
+          <div class="form-stack">
+            <!-- Barra stato IA Portable -->
+            <div class="portable-status-card">
+              <div class="portable-status-row">
+                <div>
+                  <strong>Motore IA Portable (<code>ai_locale/</code>)</strong>
+                  <div id="portableSummaryText" class="help">Verifica stato motore portable...</div>
+                </div>
+                <div class="btn-row">
+                  <button type="button" id="btnQuickStartPortable" class="btn btn-success btn-sm hidden">
+                    ▶ Accendi IA Portable
+                  </button>
+                  <button type="button" id="btnQuickStopPortable" class="btn btn-ghost-danger btn-sm hidden">
+                    ■ Spegni IA
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <label class="rule-box rule-ai">
+              <input id="cfgRunAi" type="checkbox" />
+              <div>
+                <strong>Livello 3 — Attiva Verifica Automatica con IA Locale</strong>
+                <p>Se spento, puoi comunque eseguire l'analisi tecnica istantanea e verificare singoli cluster con l'IA su richiesta.</p>
+              </div>
+            </label>
+
+            <div class="form-row-2">
+              <div class="field">
+                <label for="aiProvider">Motore IA Locale</label>
+                <select id="aiProvider">
+                  <option value="openai_compatible">IA Portable (llama-server) / LM Studio (127.0.0.1:1234)</option>
+                  <option value="ollama">Ollama Locale (localhost:11434)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="aiBaseUrl">URL Locale / LAN Aziendale</label>
+                <input id="aiBaseUrl" type="text" value="http://127.0.0.1:1234/v1" />
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="field">
+                <label for="aiModel">Modello Locale</label>
+                <input id="aiModel" type="text" value="qwen2.5-3b-instruct-q4_k_m.gguf" list="aiModelsDatalist" placeholder="es. qwen2.5-3b-instruct-q4_k_m.gguf" />
+                <datalist id="aiModelsDatalist"></datalist>
+              </div>
+              <div class="field">
+                <label for="aiMaxPairs">Max coppie IA per esecuzione</label>
+                <input id="aiMaxPairs" type="number" min="1" max="5000" value="200" />
+              </div>
+            </div>
+
+            <label class="checkbox-inline">
+              <input id="aiStrictLocal" type="checkbox" checked />
+              <strong>Blocco Privacy:</strong> impedisci qualunque chiamata verso indirizzi internet pubblici (solo <code>localhost</code> e LAN privata)
+            </label>
+
+            <div class="btn-row">
+              <button type="button" id="btnTestAi" class="btn btn-secondary">
+                Testa Connessione IA Locale
+              </button>
+              <button type="button" id="btnOpenAiWizard2" class="btn btn-secondary">
+                Configura / Scarica Modello (Wizard)
+              </button>
+            </div>
+            <div id="aiTestResult" class="ai-status-box hidden"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="action-bar mt-16">
+        <div id="analyzeStatusText" class="muted">Pronto per avviare la ricerca doppioni.</div>
+        <button type="button" id="btnRunAnalysis" class="btn btn-primary btn-lg">
+          Avvia Analisi Doppioni
+        </button>
+      </div>
+    </section>
+
+    <!-- =============================================================== -->
+    <!-- TAB 3: REVISIONE CLUSTER DI DOPPIONI                            -->
+    <!-- =============================================================== -->
+    <section id="tab-review" class="tab-panel">
+      <div class="card">
+        <div class="review-toolbar">
+          <div class="filter-group">
+            <select id="revFilterStatus">
+              <option value="all">Tutti gli stati</option>
+              <option value="pending_review">Da Verificare</option>
+              <option value="approved_all">Approvati (incl. Auto)</option>
+              <option value="auto_approved">Solo Auto-Approvati (100%)</option>
+              <option value="rejected">Rifiutati (Non doppioni)</option>
+            </select>
+
+            <select id="revFilterLevel">
+              <option value="all">Tutti i livelli</option>
+              <option value="math_certainty">Certezza Matematica (100%)</option>
+              <option value="ai_confirmed">Confermati da IA Locale</option>
+              <option value="technical_high">Match Tecnico Alto</option>
+              <option value="technical_review">Match Tecnico da Verificare</option>
+            </select>
+
+            <select id="revFilterCategory">
+              <option value="all">Tutte le categorie</option>
+            </select>
+
+            <input id="revSearch" type="search" placeholder="Cerca codice, descrizione, azienda..." />
+          </div>
+
+          <div class="bulk-actions">
+            <button type="button" id="btnBulkHigh" class="btn btn-secondary btn-sm">
+              Approva tutti ≥ 85%
+            </button>
+            <button type="button" id="btnBulkAi" class="btn btn-secondary btn-sm">
+              Approva Confermati IA
+            </button>
+            <button type="button" id="btnGoToUnified" class="btn btn-primary btn-sm">
+              Vai a Tabella Unificata →
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div id="clustersContainer" class="clusters-list mt-16">
+        <div class="card empty-state">
+          Nessun cluster generato. Carica le aziende (Step 1) e avvia l'analisi (Step 2).
+        </div>
+      </div>
+    </section>
+
+    <!-- =============================================================== -->
+    <!-- TAB 4: TABELLA UNIFICATA SEMAFORO & EXPORT EXCEL                -->
+    <!-- =============================================================== -->
+    <section id="tab-unified" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Tabella Unificata (Ordine di Priorità &amp; Cloni Allineati a Destra)</h2>
+            <p class="muted">
+              Ordinata per priorità <strong id="unifiedPriorityLabel">A. → 11 → I → W</strong>.
+              I cloni di ciascun articolo sono allineati nelle colonne successive sulla stessa riga.
+            </p>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btnExportUnified" class="btn btn-primary">
+              Esporta Excel Unificato (.xlsx)
+            </button>
+          </div>
+        </div>
+
+        <!-- Legenda semaforo cliccabile -->
+        <div class="traffic-strip">
+          <button type="button" class="traffic-pill traffic-all active" data-tl="all">
+            Tutti <strong id="tlCountAll">0</strong>
+          </button>
+          <button type="button" class="traffic-pill traffic-green" data-tl="green">
+            <span class="tl-dot tl-dot-green"></span> Verde — Nessun clone <strong id="tlCountGreen">0</strong>
+          </button>
+          <button type="button" class="traffic-pill traffic-orange" data-tl="orange">
+            <span class="tl-dot tl-dot-orange"></span> Arancio — Possibile clone <strong id="tlCountOrange">0</strong>
+          </button>
+          <button type="button" class="traffic-pill traffic-red" data-tl="red">
+            <span class="tl-dot tl-dot-red"></span> Rosso — Clone sicuro <strong id="tlCountRed">0</strong>
+          </button>
+        </div>
+
+        <!-- Filtri multipli -->
+        <div class="unified-filters mt-16">
+          <select id="uniFilterTraffic">
+            <option value="all">Semaforo: Tutti</option>
+            <option value="green">Verde — Nessun clone</option>
+            <option value="orange">Arancio — Possibile clone</option>
+            <option value="red">Rosso — Clone sicuro</option>
+          </select>
+          <select id="uniFilterPrefix">
+            <option value="all">Prefisso: Tutti</option>
+          </select>
+          <select id="uniFilterCategory">
+            <option value="all">Categoria: Tutte</option>
+          </select>
+          <select id="uniFilterStandard">
+            <option value="all">Standard: Tutti</option>
+            <option value="CLAMP">CLAMP</option>
+            <option value="DIN">DIN</option>
+            <option value="GAS">GAS</option>
+            <option value="SMS">SMS</option>
+            <option value="SALDARE">SALDARE</option>
+          </select>
+          <select id="uniFilterGm">
+            <option value="all">Gruppo Merci: Tutti</option>
+          </select>
+          <input id="uniSearch" type="search" placeholder="Cerca codice, descrizione, fornitore o clone..." />
+          <button type="button" id="btnResetUniFilters" class="btn btn-secondary btn-sm">Azzera Filtri</button>
+        </div>
+      </div>
+
+      <div class="card mt-16" style="padding:0; overflow:hidden;">
+        <div class="unified-table-wrap">
+          <table class="unified-table">
+            <thead id="unifiedTableHead"></thead>
+            <tbody id="unifiedTableBody">
+              <tr><td class="empty-state">Carica le aziende (Step 1) e avvia l'analisi (Step 2) per vedere la Tabella Unificata.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- =============================================================== -->
+    <!-- TAB 5: DIZIONARIO TECNICO EDITABILE                             -->
+    <!-- =============================================================== -->
+    <section id="tab-dictionary" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Dizionario Abbreviazioni &amp; Sinonimi Tecnici</h2>
+            <p class="muted">Personalizza come il software espande abbreviazioni umane e sinonimi aziendali (salvato localmente in <code>config/domain_dictionary.json</code>).</p>
+          </div>
+          <div class="btn-row">
+            <input id="dictSearch" type="search" placeholder="Filtra abbreviazione o termine..." />
+            <button type="button" id="btnSaveDict" class="btn btn-primary">Salva Dizionario</button>
+          </div>
+        </div>
+
+        <div class="dict-add-row">
+          <input id="dictNewKey" type="text" placeholder="Abbreviazione / sinonimo (es. g.din)" />
+          <span class="arrow-sep">→</span>
+          <input id="dictNewVal" type="text" placeholder="Termine normalizzato (es. girella din)" />
+          <button type="button" id="btnAddDictEntry" class="btn btn-secondary">+ Aggiungi</button>
+        </div>
+
+        <div class="table-wrap mt-16">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Abbreviazione / Sinonimo</th>
+                <th>Termine Normalizzato</th>
+                <th style="width:90px;">Azione</th>
+              </tr>
+            </thead>
+            <tbody id="dictTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- =================================================================== -->
+  <!-- MODAL WIZARD IA LOCALE 100% PORTABLE (3 PASSI)                      -->
+  <!-- =================================================================== -->
+  <div id="aiWizardModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="wizTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="wizTitle">Wizard Guidato — IA Locale 100% Portable</h2>
+          <p class="muted">Configura l'IA sul tuo PC senza installazioni di sistema né diritti di amministratore.</p>
+        </div>
+        <button type="button" id="btnCloseAiWizard" class="btn btn-secondary btn-sm">✕ Chiudi</button>
+      </div>
+
+      <div class="wizard-steps-bar">
+        <button type="button" class="wiz-step-pill active" data-wiz-step="1">1. Analisi PC &amp; Modello</button>
+        <button type="button" class="wiz-step-pill" data-wiz-step="2">2. Scarica / Importa Portable</button>
+        <button type="button" class="wiz-step-pill" data-wiz-step="3">3. Accendi &amp; Testa</button>
+      </div>
+
+      <!-- PASSO 1: HARDWARE & MODELLO -->
+      <div id="wizPanel1" class="wiz-panel active">
+        <div id="wizHardwareBox" class="hw-box">Rilevamento hardware del PC in corso...</div>
+
+        <h3 class="mini-title mt-16">Scegli il modello IA consigliato per il tuo PC</h3>
+        <div id="wizModelCards" class="wiz-model-grid"></div>
+
+        <div class="wiz-footer">
+          <span class="help">I file verranno salvati nella cartella portable <code id="wizModelsDir">ai_locale/models</code>.</span>
+          <button type="button" id="btnWizNext1" class="btn btn-primary">Avanti: Setup Portable →</button>
+        </div>
+      </div>
+
+      <!-- PASSO 2: DOWNLOAD AUTOMATICO / OFFLINE USB / OLLAMA -->
+      <div id="wizPanel2" class="wiz-panel">
+        <div class="wiz-option-card">
+          <div class="wiz-option-head">
+            <div>
+              <strong>Opzione A — Download Automatico 100% Portable (Consigliata)</strong>
+              <p class="muted">Scarica automaticamente il motore <code>llama-server</code> e il modello <code>.gguf</code> selezionato dentro la cartella del programma.</p>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="btnWizStartDownload" class="btn btn-primary">
+                ⬇ Scarica Motore + Modello Portable
+              </button>
+              <button type="button" id="btnWizCancelDownload" class="btn btn-ghost-danger hidden">
+                Annulla
+              </button>
+            </div>
+          </div>
+
+          <div id="wizProgressWrap" class="wiz-progress-wrap hidden">
+            <div class="wiz-progress-top">
+              <span id="wizProgressMsg">Download in corso...</span>
+              <strong id="wizProgressPct">0%</strong>
+            </div>
+            <div class="progress-bar-bg">
+              <div id="wizProgressFill" class="progress-bar-fill" style="width: 0%"></div>
+            </div>
+            <div id="wizProgressMb" class="help">0 MB</div>
+          </div>
+        </div>
+
+        <div class="wiz-option-card mt-12">
+          <strong>Opzione B — Offline da Chiavetta USB (se il PC aziendale blocca i download)</strong>
+          <p class="muted">
+            Scarica su un altro PC il modello <a id="wizDirectModelLink" href="#" target="_blank" rel="noopener">link diretto .gguf</a>
+            (e/o <code>llama-*-bin-win-cpu-x64.zip</code> da GitHub <code>ggml-org/llama.cpp</code>), poi importa qui il file dalla chiavetta:
+          </p>
+          <div class="wiz-import-row">
+            <select id="wizImportKind">
+              <option value="model">Modello (.gguf)</option>
+              <option value="engine">Motore llama-server (.zip / .exe)</option>
+            </select>
+            <input id="wizImportPath" type="text" placeholder="Percorso completo es. E:\qwen2.5-3b-instruct-q4_k_m.gguf" />
+            <button type="button" id="btnWizImportFile" class="btn btn-secondary">Importa in ai_locale</button>
+          </div>
+        </div>
+
+        <div class="wiz-option-card mt-12">
+          <div class="wiz-option-head">
+            <div>
+              <strong>Opzione C — Usa Ollama già installato sul PC</strong>
+              <p id="wizOllamaStatus" class="muted">Verifica presenza di Ollama su localhost:11434...</p>
+            </div>
+            <button type="button" id="btnWizUseOllama" class="btn btn-secondary" disabled>
+              Collega Ollama
+            </button>
+          </div>
+        </div>
+
+        <div class="wiz-footer">
+          <button type="button" id="btnWizBack2" class="btn btn-secondary">← Indietro</button>
+          <button type="button" id="btnWizNext2" class="btn btn-primary">Avanti: Accendi &amp; Testa →</button>
+        </div>
+      </div>
+
+      <!-- PASSO 3: ACCENSIONE & SELF-TEST CLAMP -->
+      <div id="wizPanel3" class="wiz-panel">
+        <div class="wiz-option-card">
+          <div class="form-row-2">
+            <div class="field">
+              <label for="wizInstalledModelSelect">Modello .gguf disponibile in <code>ai_locale/models</code></label>
+              <select id="wizInstalledModelSelect"></select>
+            </div>
+            <div class="field">
+              <label>Stato Motore Portable</label>
+              <div id="wizServerBadgeBox" style="padding-top:6px;"></div>
+            </div>
+          </div>
+
+          <div class="btn-row mt-12">
+            <button type="button" id="btnWizStartServer" class="btn btn-success">
+              ▶ Accendi IA Portable (127.0.0.1:1234)
+            </button>
+            <button type="button" id="btnWizStopServer" class="btn btn-ghost-danger">
+              ■ Spegni IA Portable
+            </button>
+            <button type="button" id="btnWizSelfTest" class="btn btn-ai">
+              ⚡ Esegui Test Tecnico (Clamp DN50 vs 2")
+            </button>
+          </div>
+        </div>
+
+        <div id="wizSelfTestResult" class="ai-status-box hidden mt-12"></div>
+
+        <div class="wiz-footer">
+          <button type="button" id="btnWizBack3" class="btn btn-secondary">← Indietro</button>
+          <button type="button" id="btnWizFinish" class="btn btn-primary">Applica Configurazione e Chiudi</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

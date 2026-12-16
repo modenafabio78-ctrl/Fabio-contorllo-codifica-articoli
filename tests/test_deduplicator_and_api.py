@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import io
+import openpyxl
+from fastapi.testclient import TestClient
+
+from backend.app import app, state
+
+client = TestClient(app)
+
+
+def test_end_to_end_demo_priority_review_and_export() -> None:
+    # 1. Load 4-company demo dataset (A., 11, I, W)
+    r_demo = client.post("/api/companies/load-demo")
+    assert r_demo.status_code == 200
+    overview = r_demo.json()["overview"]
+    assert len(overview["companies"]) == 4
+    assert overview["priority_order"] == ["A.", "11", "I", "W"]
+
+    # 2. Run deduplication analysis
+    r_an = client.post("/api/analyze", json={
+        "priority_order": ["A.", "11", "I", "W"],
+        "enable_math_supplier": True,
+        "enable_same_code_no_prefix": False,
+        "enable_technical_matching": True,
+        "technical_threshold": 72.0,
+        "auto_approve_math": True,
+        "include_within_same_company": True,
+    })
+    assert r_an.status_code == 200
+    data = r_an.json()
+    clusters = data["clusters"]
+    assert len(clusters) >= 8
+
+    # Helper to find cluster containing a specific Materiale code
+    def find_cluster(code: str) -> dict:
+        for c in clusters:
+            if any(m["materiale"] == code for m in c["members"]):
+                return c
+        raise AssertionError(f"Cluster non trovato per {code}")
+
+    # Check 4-company Clamp Portagomma DN50 / 2" cluster: A. MUST win!
+    cl_clamp = find_cluster("A.100055000010")
+    clamp_codes = {m["materiale"] for m in cl_clamp["members"]}
+    assert {"A.100055000010", "11100055000088", "I1000550000310", "W1000550000901"} <= clamp_codes
+    master_clamp = next(m for m in cl_clamp["members"] if m["is_master"])
+    assert master_clamp["materiale"] == "A.100055000010"
+
+    # Check DIN 11851 DN40 cluster (11, I, W — not in A.): 11 MUST win!
+    cl_din = find_cluster("11100055000090")
+    din_codes = {m["materiale"] for m in cl_din["members"]}
+    assert {"11100055000090", "I1000550000320", "W1000550000905"} <= din_codes
+    master_din = next(m for m in cl_din["members"] if m["is_master"])
+    assert master_din["materiale"] == "11100055000090"
+
+    # Check GAS Manicotto 3/4" cluster (I vs W): I MUST win!
+    cl_gas = find_cluster("I1000550000330")
+    gas_codes = {m["materiale"] for m in cl_gas["members"]}
+    assert {"I1000550000330", "W1000550000902"} <= gas_codes
+    master_gas = next(m for m in cl_gas["members"] if m["is_master"])
+    assert master_gas["materiale"] == "I1000550000330"
+
+    # Check Mathematical Certainty (100%) on Nipplo GAS 1/2" (11 vs W, same supplier+code)
+    cl_nip = find_cluster("11100055000099")
+    assert cl_nip["match_level"] == "math_certainty"
+    assert cl_nip["status"] == "auto_approved"
+    assert cl_nip["confidence"] == 100.0
+
+    # Check FALSE POSITIVE TRAPS were NOT merged:
+    # 1) 8 LT vs 5 LT
+    cl_vaso = find_cluster("A.100055000002")
+    vaso_codes = {m["materiale"] for m in cl_vaso["members"]}
+    assert "I1000550000002" in vaso_codes  # 8 LT same supplier+code -> merged
+    assert "W1000550000904" in vaso_codes  # 8 LITRI -> merged
+    assert "I1000550000003" not in vaso_codes  # 5 LT -> NOT merged!
+    assert "I1000550000001" not in vaso_codes  # Grundfos 230 LT -> NOT merged!
+
+    # 2) Curva 90° 316L vs 304 vs 45°
+    cl_curva = find_cluster("A.100055000030")
+    curva_codes = {m["materiale"] for m in cl_curva["members"]}
+    assert "I1000550000340" in curva_codes  # GOMITO 90° TC 1" 316L -> merged!
+    assert "A.100055000031" not in curva_codes  # AISI 304 -> NOT merged!
+    assert "W1000550000906" not in curva_codes  # 45° -> NOT merged!
+
+    # 3) Guarnizione EPDM vs PTFE
+    cl_epdm = find_cluster("A.100055000020")
+    epdm_codes = {m["materiale"] for m in cl_epdm["members"]}
+    assert "11100055000092" in epdm_codes  # GUARN. TC 2" EPDM -> merged!
+    assert "A.100055000021" not in epdm_codes  # PTFE -> NOT merged!
+
+    # 3. Test dynamic priority change (put W first -> W becomes Master!)
+    r_prio = client.put("/api/priority-order", json={"priority_order": ["W", "I", "11", "A."]})
+    assert r_prio.status_code == 200
+    r_cl_after = client.get("/api/clusters").json()["clusters"]
+    cl_gas_after = next(c for c in r_cl_after if any(m["materiale"] == "W1000550000902" for m in c["members"]))
+    master_after = next(m for m in cl_gas_after["members"] if m["is_master"])
+    assert master_after["materiale"] == "W1000550000902"
+
+    # Restore default priority order A. > 11 > I > W
+    client.put("/api/priority-order", json={"priority_order": ["A.", "11", "I", "W"]})
+
+    # 4. Verify /api/unified-table BEFORE bulk approval (has Green, Orange AND Red rows!)
+    r_uni = client.get("/api/unified-table")
+    assert r_uni.status_code == 200
+    uni = r_uni.json()
+    assert uni["counts"]["green"] >= 3
+    assert uni["counts"]["orange"] >= 2
+    assert uni["counts"]["red"] >= 3
+    assert uni["max_clones"] >= 3
+
+    # Verify strict priority ordering (A. -> 11 -> I -> W)
+    ranks = [row["priority_rank"] for row in uni["rows"]]
+    assert ranks == sorted(ranks)
+
+    # Check A.100055000010 is RED with 3 aligned clones in order 11, I, W
+    row_clamp = next(r for r in uni["rows"] if r["materiale"] == "A.100055000010")
+    assert row_clamp["traffic_light"] == "red"
+    assert row_clamp["traffic_label"] == "CLONE SICURO"
+    assert [c["prefix"] for c in row_clamp["clones"]] == ["11", "I", "W"]
+    assert row_clamp["clones"][0]["status_color"] == "red"  # 11 is math certainty
+
+    # Check A.100055000030 (Curva 90° 316L) is ORANGE (possible clone, not math certainty)
+    row_curva = next(r for r in uni["rows"] if r["materiale"] == "A.100055000030")
+    assert row_curva["traffic_light"] == "orange"
+    assert row_curva["traffic_label"] == "POSSIBILE CLONE"
+    assert [c["materiale"] for c in row_curva["clones"]] == ["I1000550000340"]
+
+    # Check I1000550000003 (5 LT) is GREEN (no clone!)
+    row_5lt = next(r for r in uni["rows"] if r["materiale"] == "I1000550000003")
+    assert row_5lt["traffic_light"] == "green"
+    assert row_5lt["traffic_label"] == "NESSUN CLONE"
+    assert row_5lt["clones"] == []
+
+    # Check multi-filters on /api/unified-table
+    r_uni_filt = client.get("/api/unified-table?traffic_light=red&standard=CLAMP&prefix=A.")
+    assert r_uni_filt.status_code == 200
+    filt_rows = r_uni_filt.json()["rows"]
+    assert len(filt_rows) >= 1
+    assert all(r["traffic_light"] == "red" and r["prefix"] == "A." and "CLAMP" in r["standards"] for r in filt_rows)
+
+    # 5. Export Excel BEFORE approving all so Green, Orange and Red rows all appear in Tabella_Unificata
+    r_exp_mixed = client.get("/api/export/excel")
+    assert r_exp_mixed.status_code == 200
+    wb_mixed = openpyxl.load_workbook(io.BytesIO(r_exp_mixed.content))
+    assert wb_mixed.sheetnames == [
+        "Tabella_Unificata",
+        "Riepilogo",
+        "Anagrafica_Pulita",
+        "Mappatura_Doppioni",
+        "Record_Info_Unificati",
+        "Da_Verificare",
+    ]
+    ws_uni = wb_mixed["Tabella_Unificata"]
+    assert "TabellaUnificata" in ws_uni.tables
+    headers = [ws_uni.cell(1, c).value for c in range(1, ws_uni.max_column + 1)]
+    assert "Stato_Clone" in headers
+    assert "Clone_1_Codice" in headers
+    assert "Clone_2_Codice" in headers
+    assert "Clone_3_Codice" in headers
+    col_mat = headers.index("Materiale") + 1
+    col_c1 = headers.index("Clone_1_Codice") + 1
+    col_c2 = headers.index("Clone_2_Codice") + 1
+    col_c3 = headers.index("Clone_3_Codice") + 1
+    # Verify A.100055000010 row has red fill and all 3 clones aligned on the right
+    found_clamp_row = None
+    for r_i in range(2, ws_uni.max_row + 1):
+        if ws_uni.cell(r_i, col_mat).value == "A.100055000010":
+            found_clamp_row = r_i
+            break
+    assert found_clamp_row is not None
+    assert ws_uni.cell(found_clamp_row, 1).value == "CLONE SICURO"
+    assert ws_uni.cell(found_clamp_row, col_mat).fill.start_color.rgb.endswith("FEE2E2")
+    assert ws_uni.cell(found_clamp_row, col_c1).value == "11100055000088"
+    assert ws_uni.cell(found_clamp_row, col_c2).value == "I1000550000310"
+    assert ws_uni.cell(found_clamp_row, col_c3).value == "W1000550000901"
+
+    # 6. Bulk approve high confidence clusters & verify Mappatura_Doppioni export
+    r_bulk = client.post("/api/clusters/bulk-decision", json={"action": "approve_high_confidence", "min_confidence": 80.0})
+    assert r_bulk.status_code == 200
+
+    r_exp = client.get("/api/export/excel")
+    assert r_exp.status_code == 200
+    wb = openpyxl.load_workbook(io.BytesIO(r_exp.content))
+    ws_map = wb["Mappatura_Doppioni"]
+    assert ws_map.max_row >= 6  # Header + approved duplicate mappings
+
+
+def test_category_filter_clamp_only() -> None:
+    client.post("/api/companies/load-demo")
+    r_an = client.post("/api/analyze", json={
+        "priority_order": ["A.", "11", "I", "W"],
+        "filter_categories": ["raccorderia_clamp"],
+        "enable_math_supplier": True,
+        "enable_technical_matching": True,
+    })
+    assert r_an.status_code == 200
+    clusters = r_an.json()["clusters"]
+    assert len(clusters) >= 2
+    assert all(c["category_id"] == "raccorderia_clamp" for c in clusters)
+    state.clear_all()
+
+
+def test_single_cluster_local_ai_verification(monkeypatch) -> None:
+    client.post("/api/companies/load-demo")
+    r_an = client.post("/api/analyze", json={
+        "priority_order": ["A.", "11", "I", "W"],
+        "enable_math_supplier": True,
+        "enable_technical_matching": True,
+    })
+    assert r_an.status_code == 200
+    # Pick a non-math cluster (e.g. GAS Manicotto 3/4")
+    clusters = r_an.json()["clusters"]
+    target = next(c for c in clusters if c["match_level"] != "math_certainty")
+
+    async def fake_eval(a, b, cfg):
+        return {
+            "is_duplicate": True,
+            "confidence": 96,
+            "reason": "Stesso raccordo: G3/4 BSP equivale a 3/4\" GAS e FEMM./FEMM. equivale a F/F.",
+            "differences": "Nessuna differenza sostanziale",
+        }
+
+    monkeypatch.setattr(state.ai_client, "evaluate_pair", fake_eval)
+
+    r_ai = client.post(f"/api/clusters/{target['cluster_id']}/verify-ai", json={
+        "enabled": True,
+        "provider": "ollama",
+        "base_url": "http://localhost:11434",
+        "model": "qwen2.5:7b",
+        "strict_local_only": True,
+    })
+    assert r_ai.status_code == 200
+    updated = r_ai.json()["cluster"]
+    assert updated["ai_checked"] is True
+    assert updated["match_level"] == "ai_confirmed"
+    assert updated["confidence"] == 96.0
+    assert "G3/4 BSP" in (updated["ai_summary"] or "")
+    state.clear_all()
+

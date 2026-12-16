@@ -1,0 +1,67 @@
+name: Build Windows Portable Package
+
+on:
+  push:
+    branches:
+      - main-Fabio
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build-windows-portable:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12 for tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run automated pytest suite
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python -m pytest -v
+
+      - name: Build Windows Portable ZIP (Python Embeddable ufficiale)
+        shell: pwsh
+        run: |
+          .\scripts\build_windows_portable.ps1
+
+      - name: Upload Portable ZIP as Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Controllo-Codifica-Articoli-Windows-Portable
+          path: dist/Controllo-Codifica-Articoli-Windows-Portable.zip
+          retention-days: 90
+
+      - name: Publish / Update GitHub Release (portable-latest)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ZipPath = "dist/Controllo-Codifica-Articoli-Windows-Portable.zip"
+          $Tag = "portable-latest"
+          $Title = "Controllo Codifica Articoli SAP — Windows Portable (Zero Installazioni)"
+          $Notes = @"
+          ### Pacchetto Windows 100% Portable (Python Embeddable ufficiale + Wizard IA Locale Portable)
+
+          1. Scarica **Controllo-Codifica-Articoli-Windows-Portable.zip** qui sotto.
+          2. Estrai la cartella sul tuo PC (o su chiavetta USB) — **non serve installare Python ne' avere permessi di amministratore**.
+          3. Fai doppio clic su **AVVIA_PORTABLE.bat**.
+          4. (Opzionale) Nella scheda **2. Motore & IA Locale**, clicca **Wizard IA Locale Portable** per scaricare o importare da chiavetta il motore IA locale (`llama-server` + modello `.gguf`).
+          "@
+
+          $exists = gh release view $Tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $Tag $ZipPath --clobber
+            gh release edit $Tag --title $Title --notes $Notes
+          } else {
+            gh release create $Tag $ZipPath --title $Title --notes $Notes
+          }
