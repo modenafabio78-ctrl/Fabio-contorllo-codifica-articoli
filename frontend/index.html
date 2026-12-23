@@ -261,10 +261,19 @@
 
             <div class="field">
               <label for="cfgThreshold">
-                Soglia minima similarità tecnica: <strong id="lblThreshold">72%</strong>
+                Soglia minima similarità tecnica: <strong id="lblThreshold">78%</strong>
               </label>
-              <input id="cfgThreshold" type="range" min="55" max="95" value="72" />
-              <span class="help">Valore consigliato: 70–78%. Più è bassa, più candidati verranno proposti per la verifica IA/umana.</span>
+              <input id="cfgThreshold" type="range" min="55" max="95" value="78" />
+              <span class="help">Valore consigliato: 76–82%. Più è alta, meno falsi positivi da descrizione vengono proposti.</span>
+            </div>
+
+            <div class="field">
+              <label for="cfgSupplierMismatch">Se due articoli hanno <code>Codice mat. fornitore</code> DIVERSO (Anti-Falsi Positivi)</label>
+              <select id="cfgSupplierMismatch">
+                <option value="block_same_supplier" selected>Blocca se stesso Fornitore + codice diverso; penalizza se fornitori diversi (Consigliato)</option>
+                <option value="block_any_diff_code">Blocca SEMPRE se entrambi hanno Codice mat. fornitore diverso (Rigoroso)</option>
+                <option value="warn_only">Segnala solo come avviso visivo (non bloccare)</option>
+              </select>
             </div>
 
             <label class="checkbox-inline">
@@ -579,15 +588,19 @@
 
       <!-- PASSO 2: DOWNLOAD AUTOMATICO / OFFLINE USB / OLLAMA -->
       <div id="wizPanel2" class="wiz-panel">
+        <div id="wizEngineStatusBanner" class="hw-box" style="margin-bottom:12px;">
+          Verifica motore IA portable...
+        </div>
+
         <div class="wiz-option-card">
           <div class="wiz-option-head">
             <div>
-              <strong>Opzione A — Download Automatico 100% Portable (Consigliata)</strong>
-              <p class="muted">Scarica automaticamente il motore <code>llama-server</code> e il modello <code>.gguf</code> selezionato dentro la cartella del programma.</p>
+              <strong>Opzione A — Download Automatico 100% Portable (1 clic)</strong>
+              <p class="muted">Scarica automaticamente solo ciò che manca (motore <code>llama-server</code> se assente + modello <code>.gguf</code> selezionato) dentro <code>ai_locale/</code>.</p>
             </div>
             <div class="btn-row">
               <button type="button" id="btnWizStartDownload" class="btn btn-primary">
-                ⬇ Scarica Motore + Modello Portable
+                ⬇ Scarica Modello / Motore
               </button>
               <button type="button" id="btnWizCancelDownload" class="btn btn-ghost-danger hidden">
                 Annulla
@@ -608,18 +621,27 @@
         </div>
 
         <div class="wiz-option-card mt-12">
-          <strong>Opzione B — Offline da Chiavetta USB (se il PC aziendale blocca i download)</strong>
+          <strong>Opzione B — Usa file già scaricati sul PC / Chiavetta USB (100% Offline)</strong>
           <p class="muted">
-            Scarica su un altro PC il modello <a id="wizDirectModelLink" href="#" target="_blank" rel="noopener">link diretto .gguf</a>
-            (e/o <code>llama-*-bin-win-cpu-x64.zip</code> da GitHub <code>ggml-org/llama.cpp</code>), poi importa qui il file dalla chiavetta:
+            Hai già scaricato il modello <a id="wizDirectModelLink" href="#" target="_blank" rel="noopener">link diretto .gguf</a>
+            o lo ZIP di <code>llama-server</code>? Selezionalo con <strong>Sfoglia...</strong> oppure copialo direttamente nella cartella <code>ai_locale</code>:
           </p>
           <div class="wiz-import-row">
             <select id="wizImportKind">
               <option value="model">Modello (.gguf)</option>
               <option value="engine">Motore llama-server (.zip / .exe)</option>
             </select>
-            <input id="wizImportPath" type="text" placeholder="Percorso completo es. E:\qwen2.5-3b-instruct-q4_k_m.gguf" />
-            <button type="button" id="btnWizImportFile" class="btn btn-secondary">Importa in ai_locale</button>
+            <input id="wizImportPath" type="text" placeholder="Clicca 'Sfoglia...' oppure incolla percorso file" />
+            <button type="button" id="btnWizBrowseFile" class="btn btn-secondary">📂 Sfoglia...</button>
+            <button type="button" id="btnWizImportFile" class="btn btn-primary">Importa in ai_locale</button>
+          </div>
+          <div class="btn-row mt-12">
+            <button type="button" id="btnWizOpenFolder" class="btn btn-secondary btn-sm">
+              📁 Apri cartella ai_locale
+            </button>
+            <button type="button" id="btnWizRescanFolder" class="btn btn-secondary btn-sm">
+              🔄 Rileva file già copiati in ai_locale
+            </button>
           </div>
         </div>
 

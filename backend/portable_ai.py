@@ -19,7 +19,9 @@ AI_ROOT_DIR = PROJECT_ROOT / "ai_locale"
 ENGINE_DIR = AI_ROOT_DIR / "engine"
 MODELS_DIR = AI_ROOT_DIR / "models"
 
-LLAMA_CPP_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+# NOTE: ggml-org/llama.cpp publishes prebuilt Windows binaries on recent prereleases (bXXXX),
+# while /releases/latest may point to a source-only tag without Windows binaries!
+LLAMA_CPP_RELEASES_LIST_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15"
 
 # Curated open-weights GGUF models optimized for Italian technical text (Apache 2.0)
 CURATED_MODELS: list[dict[str, Any]] = [
@@ -166,15 +168,62 @@ def _select_engine_asset(assets: list[dict[str, Any]], os_name: str) -> Optional
 
     for sub, ext in preferred_patterns:
         for asset, low in names_low:
-            if sub in low and low.endswith(ext):
+            if sub in low and low.endswith(ext) and not low.startswith("cudart-"):
                 return asset
     return None
+
+
+def _select_engine_asset_from_releases(releases: list[dict[str, Any]], os_name: str) -> Optional[dict[str, Any]]:
+    """Cerca il primo pacchetto binario compatibile scorrendo le release più recenti (incluse le build bXXXX)."""
+    for rel in releases:
+        assets = rel.get("assets") or []
+        if not assets:
+            continue
+        asset = _select_engine_asset(assets, os_name)
+        if asset:
+            return asset
+    return None
+
+
+def _extract_server_and_dlls(zip_path: Path, dest_dir: Path) -> Optional[Path]:
+    """Estrae llama-server(.exe) e tutte le librerie .dll/.so/.dylib dallo ZIP nella cartella engine."""
+    exe_name = "llama-server.exe" if platform.system() == "Windows" else "llama-server"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    extracted_exe: Optional[Path] = None
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            fname = Path(member.filename).name
+            low = fname.lower()
+            if low == exe_name or low.endswith(".dll") or low.endswith(".so") or ".so." in low or low.endswith(".dylib"):
+                target = dest_dir / fname
+                with zf.open(member, "r") as src_f, open(target, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f)
+                if low == exe_name:
+                    extracted_exe = target
+                    if platform.system() != "Windows":
+                        target.chmod(0o755)
+
+    # Fallback: if the ZIP had an unusual structure, extract all and locate binary
+    if extracted_exe is None:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(dest_dir)
+        for p in dest_dir.rglob(exe_name):
+            if p.is_file():
+                extracted_exe = p
+                if platform.system() != "Windows":
+                    p.chmod(0o755)
+                break
+    return extracted_exe
 
 
 class PortableAIManager:
     """
     Gestisce il motore IA 100% Portable (llama-server.exe + modelli .gguf in ai_locale/),
-    i download con barra di avanzamento, l'import offline da chiavetta USB e l'avvio/arresto automatico.
+    i download con barra di avanzamento, l'import offline da chiavetta USB, il selettore file Windows
+    e l'avvio/arresto automatico.
     """
 
     def __init__(self, ai_root: Path | None = None, port: int = 1234) -> None:
@@ -206,9 +255,33 @@ class PortableAIManager:
         self.models_dir.mkdir(parents=True, exist_ok=True)
         atexit.register(self.stop_server)
 
+    def _auto_extract_dropped_engine_zips(self) -> None:
+        """Se l'utente ha copiato a mano uno ZIP di llama.cpp dentro ai_locale/ o ai_locale/engine/, lo estrae."""
+        for search_dir in (self.engine_dir, self.ai_root):
+            if not search_dir.exists():
+                continue
+            for zp in sorted(search_dir.glob("*.zip")):
+                if "llama" in zp.name.lower() or search_dir == self.engine_dir:
+                    try:
+                        found = _extract_server_and_dlls(zp, self.engine_dir)
+                        if found is not None:
+                            return
+                    except Exception:
+                        continue
+
     def find_engine_binary(self) -> Optional[Path]:
         exe_name = "llama-server.exe" if platform.system() == "Windows" else "llama-server"
         direct = self.engine_dir / exe_name
+        if direct.exists():
+            return direct
+        for search_root in (self.engine_dir, self.ai_root):
+            if not search_root.exists():
+                continue
+            for p in search_root.rglob(exe_name):
+                if p.is_file():
+                    return p
+        # Try auto-extracting any dropped llama*.zip in ai_locale/
+        self._auto_extract_dropped_engine_zips()
         if direct.exists():
             return direct
         for p in self.engine_dir.rglob(exe_name):
@@ -218,16 +291,19 @@ class PortableAIManager:
 
     def list_local_models(self) -> list[dict[str, Any]]:
         models: list[dict[str, Any]] = []
-        if not self.models_dir.exists():
-            return models
-        for p in sorted(self.models_dir.glob("*.gguf")):
-            if p.is_file():
-                size_gb = round(p.stat().st_size / (1024 ** 3), 2)
-                models.append({
-                    "filename": p.name,
-                    "path": str(p),
-                    "size_gb": size_gb,
-                })
+        seen: set[str] = set()
+        for search_dir in (self.models_dir, self.ai_root):
+            if not search_dir.exists():
+                continue
+            for p in sorted(search_dir.glob("*.gguf")):
+                if p.is_file() and p.name not in seen:
+                    seen.add(p.name)
+                    size_gb = round(p.stat().st_size / (1024 ** 3), 2)
+                    models.append({
+                        "filename": p.name,
+                        "path": str(p),
+                        "size_gb": size_gb,
+                    })
         return models
 
     def _is_process_alive(self) -> bool:
@@ -238,7 +314,6 @@ class PortableAIManager:
         local_models = self.list_local_models()
         alive = self._is_process_alive()
 
-        # Check if llama-server is actually responsive
         healthy = False
         if alive:
             try:
@@ -253,7 +328,6 @@ class PortableAIManager:
             if self.server_state in ("running", "starting"):
                 self.server_state = "stopped"
 
-        # Quick non-blocking check if Ollama is already running on localhost:11434
         ollama_detected = False
         ollama_models: list[str] = []
         try:
@@ -287,6 +361,7 @@ class PortableAIManager:
                 "models": ollama_models,
             },
             "download": dict(self.download_state),
+            "can_native_picker": platform.system() == "Windows",
         }
 
     def cancel_download(self) -> None:
@@ -361,22 +436,22 @@ class PortableAIManager:
             if download_engine and self.find_engine_binary() is None:
                 self.download_state.update({
                     "stage": "engine",
-                    "message": "Ricerca ultima versione ufficiale di llama.cpp...",
+                    "message": "Ricerca ultima build ufficiale Windows di llama.cpp...",
                     "percent": 0.0,
                 })
                 async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
                     rel_resp = await client.get(
-                        LLAMA_CPP_RELEASES_API,
+                        LLAMA_CPP_RELEASES_LIST_API,
                         headers={"User-Agent": "ControlloCodificaArticoli/1.0"},
                     )
                     rel_resp.raise_for_status()
-                    assets = rel_resp.json().get("assets", [])
+                    releases = rel_resp.json()
 
-                asset = _select_engine_asset(assets, platform.system())
+                asset = _select_engine_asset_from_releases(releases, platform.system())
                 if not asset:
                     raise RuntimeError(
                         f"Nessun pacchetto precompilato llama.cpp trovato per {platform.system()}. "
-                        "Puoi importare manualmente llama-server.exe nella cartella ai_locale/engine."
+                        "Puoi importare manualmente lo ZIP con Opzione B (Sfoglia file)."
                     )
 
                 zip_dest = self.engine_dir / asset["name"]
@@ -386,14 +461,10 @@ class PortableAIManager:
                     stage="engine",
                     label=f"motore IA ({asset['name']})",
                 )
-                self.download_state["message"] = "Estrazione motore IA portable..."
+                self.download_state["message"] = "Estrazione llama-server e librerie DLL..."
                 if zip_dest.suffix == ".zip":
-                    with zipfile.ZipFile(zip_dest, "r") as zf:
-                        zf.extractall(self.engine_dir)
+                    _extract_server_and_dlls(zip_dest, self.engine_dir)
                     zip_dest.unlink(missing_ok=True)
-                engine_bin = self.find_engine_binary()
-                if engine_bin and platform.system() != "Windows":
-                    engine_bin.chmod(0o755)
 
             # 2. Download GGUF model if needed
             if download_model and model_info:
@@ -428,37 +499,116 @@ class PortableAIManager:
                 "error": str(exc),
             })
 
+    def pick_local_file_windows(self, kind: str = "model") -> Optional[str]:
+        """Apre il selettore file nativo di Windows (OpenFileDialog) e restituisce il percorso scelto."""
+        if platform.system() != "Windows":
+            raise ValueError("Il selettore file nativo è disponibile su Windows; inserisci il percorso a mano.")
+        if kind == "model":
+            flt = "Modelli IA GGUF (*.gguf)|*.gguf|Tutti i file (*.*)|*.*"
+            title = "Seleziona file modello IA (.gguf)"
+        else:
+            flt = "Motore llama-server (*.zip;*.exe)|*.zip;*.exe|Tutti i file (*.*)|*.*"
+            title = "Seleziona archivio ZIP o llama-server.exe"
+
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
+            f"$dlg.Title = '{title}'; "
+            f"$dlg.Filter = '{flt}'; "
+            "$dlg.RestoreDirectory = $true; "
+            "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        chosen = (res.stdout or "").strip()
+        return chosen or None
+
+    def open_ai_folder(self, subfolder: str = "root") -> str:
+        target = self.ai_root
+        if subfolder == "models":
+            target = self.models_dir
+        elif subfolder == "engine":
+            target = self.engine_dir
+        target.mkdir(parents=True, exist_ok=True)
+        if platform.system() == "Windows":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        elif platform.system() == "Darwin":
+            subprocess.Popen(["open", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        return str(target)
+
     def import_local_file(self, source_path_str: str, kind: str = "model") -> dict[str, Any]:
         """
-        Importa un file locale (es. da chiavetta USB) nella cartella portable ai_locale/models o ai_locale/engine.
-        Supporta file .gguf (modelli) oppure .exe/.zip (motore llama-server).
+        Importa un file locale (es. da Download o chiavetta USB) nella cartella portable ai_locale/.
+        Se si importa llama-server.exe da una cartella già estratta, copia anche TUTTE le DLL affiancate!
         """
         src = Path(source_path_str.strip().strip('"').strip("'"))
-        if not src.exists() or not src.is_file():
-            raise ValueError(f"File non trovato al percorso indicato: '{src}'.")
+        if not src.exists():
+            raise ValueError(f"Percorso non trovato: '{src}'.")
 
         if kind == "model":
-            if src.suffix.lower() != ".gguf":
+            if not src.is_file() or src.suffix.lower() != ".gguf":
                 raise ValueError("Il file del modello deve avere estensione .gguf.")
             dest = self.models_dir / src.name
             if src.resolve() != dest.resolve():
                 shutil.copy2(src, dest)
             return {"ok": True, "kind": "model", "filename": dest.name, "path": str(dest)}
-        else:
-            if src.suffix.lower() == ".zip":
-                with zipfile.ZipFile(src, "r") as zf:
-                    zf.extractall(self.engine_dir)
-                engine_bin = self.find_engine_binary()
-                if not engine_bin:
-                    raise ValueError("Lo ZIP importato non contiene llama-server.exe / llama-server.")
-                return {"ok": True, "kind": "engine", "filename": engine_bin.name, "path": str(engine_bin)}
-            else:
-                dest = self.engine_dir / src.name
-                if src.resolve() != dest.resolve():
-                    shutil.copy2(src, dest)
-                if platform.system() != "Windows":
-                    dest.chmod(0o755)
-                return {"ok": True, "kind": "engine", "filename": dest.name, "path": str(dest)}
+
+        # Engine import: supports folder, .zip, or llama-server.exe (with companion DLLs!)
+        exe_name = "llama-server.exe" if platform.system() == "Windows" else "llama-server"
+        if src.is_dir():
+            copied = 0
+            found_exe: Optional[Path] = None
+            for item in src.iterdir():
+                if not item.is_file():
+                    continue
+                low = item.name.lower()
+                if low == exe_name or low.endswith(".dll") or low.endswith(".so") or ".so." in low or low.endswith(".dylib"):
+                    dst = self.engine_dir / item.name
+                    if item.resolve() != dst.resolve():
+                        shutil.copy2(item, dst)
+                    copied += 1
+                    if low == exe_name:
+                        found_exe = dst
+            if not found_exe:
+                raise ValueError(f"La cartella '{src}' non contiene {exe_name}.")
+            return {"ok": True, "kind": "engine", "filename": found_exe.name, "path": str(found_exe), "files_copied": copied}
+
+        if src.suffix.lower() == ".zip":
+            engine_bin = _extract_server_and_dlls(src, self.engine_dir)
+            if not engine_bin:
+                raise ValueError(f"Lo ZIP importato non contiene {exe_name}.")
+            return {"ok": True, "kind": "engine", "filename": engine_bin.name, "path": str(engine_bin)}
+
+        # Single executable selected: copy executable + ALL companion DLLs from the same directory!
+        dest = self.engine_dir / src.name
+        if src.resolve() != dest.resolve():
+            shutil.copy2(src, dest)
+        if platform.system() != "Windows":
+            dest.chmod(0o755)
+
+        dll_count = 0
+        for sibling in src.parent.iterdir():
+            if sibling.is_file():
+                low = sibling.name.lower()
+                if low.endswith(".dll") or low.endswith(".so") or ".so." in low or low.endswith(".dylib"):
+                    dst_dll = self.engine_dir / sibling.name
+                    if sibling.resolve() != dst_dll.resolve():
+                        shutil.copy2(sibling, dst_dll)
+                    dll_count += 1
+
+        return {
+            "ok": True,
+            "kind": "engine",
+            "filename": dest.name,
+            "path": str(dest),
+            "dlls_copied": dll_count,
+        }
 
     async def start_server(self, model_filename: str = "") -> dict[str, Any]:
         engine_bin = self.find_engine_binary()
@@ -472,7 +622,7 @@ class PortableAIManager:
         if not local_models:
             raise ValueError(
                 "Nessun modello .gguf trovato in ai_locale/models. "
-                "Scarica un modello consigliato o importalo da chiavetta nel Passo 2."
+                "Scarica un modello consigliato o importalo da chiavetta/Download nel Passo 2."
             )
 
         chosen = None
@@ -481,7 +631,6 @@ class PortableAIManager:
         if not chosen:
             chosen = local_models[0]
 
-        # Stop any previous instance cleanly
         if self._is_process_alive():
             if self.active_model_filename == chosen["filename"] and self.server_state == "running":
                 return await self.get_status()
@@ -518,19 +667,22 @@ class PortableAIManager:
             self.server_error = str(exc)
             raise ValueError(f"Impossibile avviare llama-server: {exc}") from exc
 
-        # Wait up to 45s for model loading and /health == 200
-        deadline = time.monotonic() + 45.0
+        # Wait up to 90s for large 7B models to load into RAM on slower office disks
+        deadline = time.monotonic() + 90.0
         async with httpx.AsyncClient(timeout=2.0) as client:
             while time.monotonic() < deadline:
                 if not self._is_process_alive():
                     err_out = ""
                     if self.process and self.process.stderr:
                         try:
-                            err_out = self.process.stderr.read().decode("utf-8", errors="ignore")[-400:]
+                            err_out = self.process.stderr.read().decode("utf-8", errors="ignore")[-450:]
                         except Exception:
                             pass
                     self.server_state = "error"
-                    self.server_error = err_out or "Il processo llama-server si è chiuso inaspettatamente."
+                    self.server_error = err_out or (
+                        "Il processo llama-server si è chiuso inaspettatamente "
+                        "(verifica che tutte le .dll di llama.cpp siano presenti in ai_locale/engine)."
+                    )
                     raise ValueError(f"Avvio IA Portable fallito: {self.server_error}")
 
                 try:

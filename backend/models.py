@@ -38,6 +38,7 @@ class ExtractedAttributes(BaseModel):
     alloy: str = ""
     elastomer: str = ""
     gender: str = ""
+    residual_numbers: list[str] = Field(default_factory=list)
     normalized_text: str = ""
     tokens: list[str] = Field(default_factory=list)
 
@@ -97,7 +98,12 @@ class AnalysisConfig(BaseModel):
     enable_math_supplier: bool = True
     enable_same_code_no_prefix: bool = False
     enable_technical_matching: bool = True
-    technical_threshold: float = 72.0
+    technical_threshold: float = 78.0
+    supplier_code_mismatch_mode: Literal[
+        "block_same_supplier",
+        "block_any_diff_code",
+        "warn_only",
+    ] = "block_same_supplier"
     auto_approve_math: bool = True
     include_within_same_company: bool = True
     include_orphan_info_records: bool = True

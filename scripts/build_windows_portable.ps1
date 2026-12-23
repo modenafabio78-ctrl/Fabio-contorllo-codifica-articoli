@@ -63,9 +63,44 @@ Copy-Item -Force (Join-Path $RepoRoot "README.md") (Join-Path $StageDir "README.
 # Rimuovi eventuali __pycache__ per uno ZIP pulito
 Get-ChildItem -Path $StageDir -Directory -Recurse -Filter "__pycache__" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
-# Cartelle portable per l'IA Locale (gestite dal Wizard integrato)
-New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "ai_locale\engine") | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "ai_locale\models") | Out-Null
+# Cartelle portable per l'IA Locale (con motore llama-server.exe + DLL gia' pre-incluso!)
+$EngineDir = Join-Path $StageDir "ai_locale\engine"
+$ModelsDir = Join-Path $StageDir "ai_locale\models"
+New-Item -ItemType Directory -Force -Path $EngineDir | Out-Null
+New-Item -ItemType Directory -Force -Path $ModelsDir | Out-Null
+
+Write-Host "[4b/6] Pre-installazione motore IA Locale Portable (llama-server.exe + DLL)..."
+try {
+    $Headers = @{ "User-Agent" = "ControlloCodificaArticoli-Builder/1.0" }
+    $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10" -Headers $Headers
+    $WinAsset = $null
+    foreach ($rel in $Releases) {
+        $found = $rel.assets | Where-Object { $_.name -match "bin-win-cpu-x64\.zip$" -and $_.name -notmatch "^cudart-" } | Select-Object -First 1
+        if ($found) { $WinAsset = $found; break }
+    }
+    if ($WinAsset) {
+        $LlamaZip = Join-Path $DistDir $WinAsset.name
+        $LlamaTmp = Join-Path $DistDir "llama_tmp"
+        Write-Host "  Download $($WinAsset.name)..."
+        Invoke-WebRequest -Uri $WinAsset.browser_download_url -OutFile $LlamaZip -UseBasicParsing
+        if (Test-Path $LlamaTmp) { Remove-Item -Recurse -Force $LlamaTmp }
+        Expand-Archive -Path $LlamaZip -DestinationPath $LlamaTmp -Force
+        # Copy only llama-server.exe + all companion DLLs to keep ZIP compact (~10-15 MB)
+        Get-ChildItem -Path $LlamaTmp -Recurse -File | Where-Object {
+            $_.Name -ieq "llama-server.exe" -or $_.Extension -ieq ".dll"
+        } | ForEach-Object {
+            Copy-Item -Force $_.FullName (Join-Path $EngineDir $_.Name)
+        }
+        Remove-Item -Force $LlamaZip
+        Remove-Item -Recurse -Force $LlamaTmp
+        $HasServer = Test-Path (Join-Path $EngineDir "llama-server.exe")
+        Write-Host "  llama-server.exe pre-installato: $HasServer"
+    } else {
+        Write-Warning "Asset llama.cpp bin-win-cpu-x64.zip non trovato; sara' scaricabile dal Wizard."
+    }
+} catch {
+    Write-Warning "Pre-installazione llama-server saltata: $_"
+}
 
 # Launcher doppio clic Windows 100% Portable
 $BatContent = @"

@@ -119,10 +119,11 @@ class DomainEngine:
         angles_deg = self._extract_angles(lower)
         pressures_bar = self._extract_pressures(lower)
 
-        # 5. Extract alloy / material, elastomer, thread gender
+        # 5. Extract alloy / material, elastomer, thread gender, residual technical numbers
         alloy = self._extract_alloy(lower, normalized)
         elastomer = self._extract_elastomer(lower, normalized)
         gender = self._extract_gender(lower, normalized)
+        residual_numbers = self._extract_residual_numbers(lower)
 
         # 6. Classify technical category
         category_id, category_label = self._classify_category(
@@ -157,6 +158,7 @@ class DomainEngine:
             alloy=alloy,
             elastomer=elastomer,
             gender=gender,
+            residual_numbers=residual_numbers,
             normalized_text=" ".join(canonical_tokens),
             tokens=canonical_tokens,
         )
@@ -496,7 +498,46 @@ class DomainEngine:
 
         return tokens
 
-    def compare_materials(self, a: MaterialRecord, b: MaterialRecord) -> tuple[float, list[str], list[str]]:
+    def _extract_residual_numbers(self, raw_lower: str) -> list[str]:
+        """
+        Estrae eventuali numeri/codici tecnici residui nella descrizione (es. O-ring 2037 vs 2050,
+        M8x30 vs M8x50, 24V vs 230V, serie 10 vs 20) escludendo i valori già normalizzati
+        come DN, pollici, volumi, mm, angoli, pressioni, leghe e codici norma DIN/ISO.
+        """
+        s = raw_lower
+        # Strip already-handled structured technical numbers
+        strip_patterns = [
+            r"\bdin\s*(?:1185[0-9]|11864|32676)\b",
+            r"\b(?:iso\s*(?:2852|228|2037)|bs\s*4825|sms\s*1145|uni\s*338|en\s*10226)\b",
+            r"\b(?:aisi[\s\-]*(?:316l?|304l?)|316l?|304l?|1\.4404|1\.4401|1\.4301|1\.4307|cw617n)\b",
+            r"\bdn\s*\d{1,3}(?:\s*[/\-x×]\s*(?:dn\s*)?\d{1,3})?\b",
+            r'(?:g\s*)?(?:1|2)\s*["\.\-\s]\s*(?:1/4|1/2)\s*"?',
+            r'(?:\bg\s*)?(?:1/8|1/4|3/8|1/2|3/4|5/4|6/4)\s*"?',
+            r'(?:\bg\s*[1-8]\b|(?<![\d,\.])[1-8]\s*(?:"|poll(?:ici)?))',
+            r"(?:ø|Ø|diam\.?|d\.)\s*\d+(?:[.,]\d+)?",
+            r"(?<![a-z0-9])\d+(?:[.,]\d+)?\s*(?:mm|lt\.?|litri|litro|l|ml|bar)\b",
+            r"\b\d{2,3}(?:[.,]\d)?\s*[x×]\s*\d+(?:[.,]\d)?\b",
+            r"\b(?:45|90|180)\s*(?:°|gr\.?|gradi|deg)\b",
+            r"\b(?:curva|gomito|elbow)\b[^0-9]{0,15}\b(?:45|90|180)\b",
+            r"\bpn\s*\d+(?:[.,]\d+)?\b",
+        ]
+        for pat in strip_patterns:
+            s = re.sub(pat, " ", s)
+
+        found: list[str] = []
+        # Capture metric thread sizes (m8, m10x30), voltage/wattage (24v, 230v), or standalone technical numbers (>=2 digits or with decimal/range)
+        for m in re.finditer(r"\b(m\d{1,2}(?:x\d{1,3})?|\d{2,6}(?:[.,]\d+)?(?:v|w|hz|a)?)\b", s):
+            tok = m.group(1).replace(",", ".")
+            if tok not in found:
+                found.append(tok)
+        return sorted(found)
+
+    def compare_materials(
+        self,
+        a: MaterialRecord,
+        b: MaterialRecord,
+        supplier_code_mismatch_mode: str = "block_same_supplier",
+    ) -> tuple[float, list[str], list[str]]:
         """
         Confronta due articoli a livello tecnico/semantico.
         Restituisce (score 0..100, reasons, conflicts).
@@ -667,15 +708,80 @@ class DomainEngine:
                 hard_conflict_count += 1
                 conflicts.append(f"Pressione nominale diversa ({attr_a.pressures_bar} vs {attr_b.pressures_bar})")
 
-        # 11. Same SAP Gruppo merci bonus (only if no hard physical conflict)
+        # 11. Residual numeric codes/sizes (e.g. ORING 2037 vs 2050, M8x30 vs M8x50, 24V vs 230V)
+        if attr_a.residual_numbers and attr_b.residual_numbers:
+            if attr_a.residual_numbers == attr_b.residual_numbers:
+                score += 4.0
+            else:
+                score -= 38.0
+                hard_conflict_count += 1
+                conflicts.append(
+                    f"Codici/misure numeriche diverse in descrizione ({', '.join(attr_a.residual_numbers)} vs {', '.join(attr_b.residual_numbers)})"
+                )
+
+        # 12. Supplier material code anti-false-positive check!
+        sup_codes_a: dict[str, set[str]] = {}
+        all_codes_a: set[str] = set()
+        for r in a.info_records:
+            if r.codice_mat_fornitore_norm:
+                all_codes_a.add(r.codice_mat_fornitore_norm)
+                if r.fornitore_code:
+                    sup_codes_a.setdefault(r.fornitore_code, set()).add(r.codice_mat_fornitore_norm)
+
+        sup_codes_b: dict[str, set[str]] = {}
+        all_codes_b: set[str] = set()
+        for r in b.info_records:
+            if r.codice_mat_fornitore_norm:
+                all_codes_b.add(r.codice_mat_fornitore_norm)
+                if r.fornitore_code:
+                    sup_codes_b.setdefault(r.fornitore_code, set()).add(r.codice_mat_fornitore_norm)
+
+        if all_codes_a and all_codes_b and all_codes_a.isdisjoint(all_codes_b):
+            shared_suppliers = set(sup_codes_a.keys()) & set(sup_codes_b.keys())
+            if shared_suppliers:
+                sup_id = sorted(shared_suppliers)[0]
+                ca = sorted(sup_codes_a[sup_id])[0]
+                cb = sorted(sup_codes_b[sup_id])[0]
+                msg = f"Stesso Fornitore ({sup_id}) ma Codice mat. fornitore diverso ({ca} vs {cb})"
+                conflicts.append(msg)
+                if supplier_code_mismatch_mode in ("block_same_supplier", "block_any_diff_code"):
+                    score -= 45.0
+                    hard_conflict_count += 1
+                else:
+                    score -= 12.0
+            else:
+                ca = sorted(all_codes_a)[0]
+                cb = sorted(all_codes_b)[0]
+                msg = f"Codici mat. fornitore diversi ({ca} vs {cb})"
+                conflicts.append(msg)
+                if supplier_code_mismatch_mode == "block_any_diff_code":
+                    score -= 45.0
+                    hard_conflict_count += 1
+                elif supplier_code_mismatch_mode == "block_same_supplier":
+                    score -= 22.0
+
+        # 13. Same SAP Gruppo merci bonus (only if no hard physical conflict)
         if a.gruppo_merci and b.gruppo_merci and a.gruppo_merci.upper() == b.gruppo_merci.upper():
             if hard_conflict_count == 0:
                 score += 3.0
             reasons.append(f"Stesso gruppo merci SAP ({a.gruppo_merci})")
 
+        # Clamp positive score to 99 BEFORE applying soft supplier-code mismatch cap
+        score = min(99.0, score)
+
+        # If different suppliers have different supplier material codes in default mode, cap cleanly
+        if (
+            all_codes_a
+            and all_codes_b
+            and all_codes_a.isdisjoint(all_codes_b)
+            and not (set(sup_codes_a.keys()) & set(sup_codes_b.keys()))
+            and supplier_code_mismatch_mode == "block_same_supplier"
+        ):
+            score = min(score, 82.0 if base_score >= 95.0 else 72.0)
+
         # Cap score strictly below duplicate threshold whenever a hard physical conflict exists
         if hard_conflict_count >= 1:
-            cap = 52.0 if hard_conflict_count == 1 else 35.0
+            cap = 50.0 if hard_conflict_count == 1 else 35.0
             score = min(score, cap)
 
         # Clamp score 0..99 (100 is reserved for mathematical certainty!)

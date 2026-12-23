@@ -592,6 +592,26 @@ async def portable_ai_import_local(req: PortableImportRequest) -> dict[str, Any]
         raise HTTPException(status_code=400, detail=f"Errore importazione file: {exc}") from exc
 
 
+@app.post("/api/portable-ai/pick-file")
+async def portable_ai_pick_file(kind: str = "model") -> dict[str, Any]:
+    try:
+        chosen = state.portable_ai.pick_local_file_windows(kind=kind)
+        return {"ok": True, "path": chosen or ""}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Errore selettore file: {exc}") from exc
+
+
+@app.post("/api/portable-ai/open-folder")
+async def portable_ai_open_folder(subfolder: str = "root") -> dict[str, Any]:
+    try:
+        opened = state.portable_ai.open_ai_folder(subfolder=subfolder)
+        return {"ok": True, "path": opened}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Impossibile aprire cartella: {exc}") from exc
+
+
 @app.post("/api/portable-ai/start")
 async def portable_ai_start(req: PortableStartRequest) -> dict[str, Any]:
     try:

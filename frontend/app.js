@@ -392,7 +392,8 @@
       enable_math_supplier: $("cfgMathSupplier").checked,
       enable_same_code_no_prefix: $("cfgSameCodeNoPrefix").checked,
       enable_technical_matching: $("cfgTechnicalMatch").checked,
-      technical_threshold: Number($("cfgThreshold").value) || 72,
+      technical_threshold: Number($("cfgThreshold").value) || 78,
+      supplier_code_mismatch_mode: $("cfgSupplierMismatch").value || "block_same_supplier",
       auto_approve_math: $("cfgAutoApproveMath").checked,
       include_within_same_company: $("cfgWithinSameCompany").checked,
       include_orphan_info_records: true,
@@ -1034,13 +1035,53 @@
 
     $("btnWizStartDownload").addEventListener("click", startPortableDownload);
     $("btnWizCancelDownload").addEventListener("click", cancelPortableDownload);
+    $("btnWizBrowseFile").addEventListener("click", browsePortableFile);
     $("btnWizImportFile").addEventListener("click", importPortableFile);
+    $("btnWizOpenFolder").addEventListener("click", openPortableFolder);
+    $("btnWizRescanFolder").addEventListener("click", async () => {
+      const st = await loadPortableAiStatus();
+      if (st) {
+        const nMod = (st.local_models || []).length;
+        showToast(
+          `Rilevamento completato: motore ${st.engine_installed ? "PRONTO" : "mancante"}, ${nMod} modello/i .gguf trovati.`,
+          st.engine_installed && nMod > 0 ? "success" : "info"
+        );
+      }
+    });
     $("btnWizUseOllama").addEventListener("click", useDetectedOllama);
     $("btnWizStartServer").addEventListener("click", () => startPortableServer($("wizInstalledModelSelect").value));
     $("btnWizStopServer").addEventListener("click", stopPortableServer);
     $("btnQuickStartPortable").addEventListener("click", () => startPortableServer(""));
     $("btnQuickStopPortable").addEventListener("click", stopPortableServer);
     $("btnWizSelfTest").addEventListener("click", runPortableSelfTest);
+  }
+
+  async function browsePortableFile() {
+    const kind = $("wizImportKind").value;
+    const btn = $("btnWizBrowseFile");
+    btn.disabled = true;
+    btn.textContent = "Apertura...";
+    try {
+      const res = await apiFetch(`/api/portable-ai/pick-file?kind=${encodeURIComponent(kind)}`, { method: "POST" });
+      if (res.path) {
+        $("wizImportPath").value = res.path;
+        showToast("File selezionato! Ora clicca 'Importa in ai_locale'.", "success");
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "📂 Sfoglia...";
+    }
+  }
+
+  async function openPortableFolder() {
+    try {
+      const res = await apiFetch("/api/portable-ai/open-folder?subfolder=root", { method: "POST" });
+      showToast(`Cartella aperta: ${res.path}`, "info");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
   }
 
   // =========================================================================
@@ -1080,6 +1121,8 @@
       sumEl.innerHTML = `<span class="tl-badge tl-badge-green">ACCESA</span> Modello <code>${esc(srv.active_model)}</code> attivo su <code>${esc(srv.base_url)}</code>`;
     } else if (hasEngine && hasModel) {
       sumEl.innerHTML = `<span class="tl-badge tl-badge-orange">PRONTA (Spenta)</span> ${models.length} modello/i .gguf in <code>ai_locale/models</code>. Premi "Accendi IA Portable".`;
+    } else if (hasEngine && !hasModel) {
+      sumEl.innerHTML = `<span class="tl-badge tl-badge-green">Motore IA Già Pronto</span> Manca solo il modello <code>.gguf</code>: clicca <strong>"★ Wizard IA Locale Portable"</strong> per scaricarlo o selezionarlo da disco.`;
     } else if (st.ollama && st.ollama.detected) {
       sumEl.innerHTML = `<span class="tl-badge tl-badge-green">Ollama Rilevato</span> Ollama locale pronto su <code>localhost:11434</code> (${(st.ollama.models || []).length} modelli).`;
     } else {
@@ -1134,7 +1177,23 @@
       lnk.textContent = chosenCurated.filename;
     }
 
-    // 3. Wizard Step 2 — Download Progress & Ollama
+    // 3. Wizard Step 2 — Engine Status Banner, Download Progress & Ollama
+    const engBanner = $("wizEngineStatusBanner");
+    if (engBanner) {
+      engBanner.innerHTML = `
+        <div>
+          <strong>Motore IA (<code>llama-server</code>):</strong>
+          ${hasEngine ? `<span class="tl-badge tl-badge-green">PRONTO ✓</span>` : `<span class="tl-badge tl-badge-orange">Da scaricare / importare</span>`}
+          &nbsp;&nbsp;|&nbsp;&nbsp;
+          <strong>Modelli <code>.gguf</code> presenti:</strong>
+          ${hasModel ? `<span class="tl-badge tl-badge-green">${models.length} pronto/i ✓</span>` : `<span class="tl-badge tl-badge-orange">Nessuno (seleziona o scarica sotto)</span>`}
+        </div>`;
+    }
+    const browseBtn = $("btnWizBrowseFile");
+    if (browseBtn) {
+      browseBtn.classList.toggle("hidden", !st.can_native_picker);
+    }
+
     const dl = st.download || {};
     const showProg = dl.running || (dl.stage && dl.stage !== "idle");
     $("wizProgressWrap").classList.toggle("hidden", !showProg);

@@ -123,3 +123,48 @@ def test_parse_ai_json_response_resilient() -> None:
     assert parsed["is_duplicate"] is True
     assert parsed["confidence"] == 94
     assert "DN50" in parsed["reason"]
+
+
+def test_residual_numbers_prevent_false_duplicates() -> None:
+    eng = DomainEngine()
+    or1 = _mat("A.100", "GUARNIZIONE ORING 2037 EPDM")
+    or2 = _mat("I.100", "GUARNIZIONE ORING 2050 EPDM")
+    score_or, _, conf_or = eng.compare_materials(or1, or2)
+    assert score_or <= 55.0
+    assert any("numeriche diverse" in c for c in conf_or)
+
+    v1 = _mat("A.200", "VITE TE M8X30 AISI 316")
+    v2 = _mat("W.200", "VITE TE M8X50 AISI 316")
+    score_v, _, conf_v = eng.compare_materials(v1, v2)
+    assert score_v <= 55.0
+    assert any("numeriche diverse" in c for c in conf_v)
+
+
+def test_supplier_material_code_mismatch_rules() -> None:
+    from backend.models import InfoRecord
+
+    eng = DomainEngine()
+    a = _mat("A.500", "RACCORDO PORTAGOMMA CLAMP DN50 AISI 316L", "R010")
+    b = _mat("I.500", "RACCORDO PORTAGOMMA CLAMP DN50 AISI 316L", "R010")
+
+    # Case 1: SAME supplier, DIFFERENT supplier material code -> BLOCKED by default!
+    a.info_records = [InfoRecord(fornitore_code="1020450", codice_mat_fornitore_norm="IXP100", codice_mat_fornitore_raw="IXP-100")]
+    b.info_records = [InfoRecord(fornitore_code="1020450", codice_mat_fornitore_norm="IXP200", codice_mat_fornitore_raw="IXP-200")]
+
+    score_same_sup, _, conf_same_sup = eng.compare_materials(a, b, supplier_code_mismatch_mode="block_same_supplier")
+    assert score_same_sup <= 55.0
+    assert any("Stesso Fornitore" in c for c in conf_same_sup)
+
+    # Case 2: DIFFERENT suppliers, DIFFERENT supplier material codes:
+    b.info_records = [InfoRecord(fornitore_code="1099999", codice_mat_fornitore_norm="ALTRO999", codice_mat_fornitore_raw="ALTRO-999")]
+
+    # In strict mode -> BLOCKED!
+    score_strict, _, conf_strict = eng.compare_materials(a, b, supplier_code_mismatch_mode="block_any_diff_code")
+    assert score_strict <= 55.0
+    assert any("Codici mat. fornitore diversi" in c for c in conf_strict)
+
+    # In default mode -> penalized (-22) with visible warning
+    score_def, _, conf_def = eng.compare_materials(a, b, supplier_code_mismatch_mode="block_same_supplier")
+    assert score_def < 95.0
+    assert any("Codici mat. fornitore diversi" in c for c in conf_def)
+

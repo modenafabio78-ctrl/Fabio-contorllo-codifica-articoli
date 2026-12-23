@@ -199,7 +199,9 @@ class DeduplicationEngine:
                         if pk in pair_matches_map:
                             continue
                         # Verify no severe technical contradiction before matching solely on stripped code
-                        tech_score, tech_reasons, tech_conflicts = self.domain_engine.compare_materials(a, b)
+                        tech_score, tech_reasons, tech_conflicts = self.domain_engine.compare_materials(
+                            a, b, supplier_code_mismatch_mode=config.supplier_code_mismatch_mode
+                        )
                         pair_matches_map[pk] = PairMatch(
                             uid_a=pk[0],
                             uid_b=pk[1],
@@ -252,7 +254,9 @@ class DeduplicationEngine:
                     continue
                 a = materials_by_uid[pk[0]]
                 b = materials_by_uid[pk[1]]
-                score, reasons, conflicts = self.domain_engine.compare_materials(a, b)
+                score, reasons, conflicts = self.domain_engine.compare_materials(
+                    a, b, supplier_code_mismatch_mode=config.supplier_code_mismatch_mode
+                )
                 if score >= config.technical_threshold:
                     pair_matches_map[pk] = PairMatch(
                         uid_a=pk[0],
