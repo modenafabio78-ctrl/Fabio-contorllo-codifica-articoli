@@ -1,5 +1,7 @@
 @echo off
 chcp 65001 >nul
+set NO_PROXY=127.0.0.1,localhost
+set no_proxy=127.0.0.1,localhost
 echo ============================================================
 echo   Controllo Codifica Articoli SAP - Avvio Locale (Windows)
 echo ============================================================

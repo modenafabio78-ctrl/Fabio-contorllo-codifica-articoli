@@ -152,7 +152,8 @@ class LocalAIClient:
     ) -> dict[str, Any]:
         url = validate_local_url(base_url, strict_local_only=strict_local_only)
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            # trust_env=False bypasses corporate HTTP_PROXY/HTTPS_PROXY for local/LAN AI servers
+            async with httpx.AsyncClient(timeout=8.0, trust_env=False) as client:
                 if provider == "ollama":
                     resp = await client.get(f"{url}/api/tags")
                     resp.raise_for_status()
@@ -186,7 +187,7 @@ class LocalAIClient:
                 "models": [],
                 "message": (
                     f"Impossibile raggiungere il server IA locale ({url}): {exc}. "
-                    "Assicurati che Ollama (es. 'ollama serve') o LM Studio sia avviato in locale."
+                    "Assicurati che il motore IA Portable o Ollama sia avviato in locale."
                 ),
             }
 
@@ -204,7 +205,8 @@ class LocalAIClient:
             "Restituisci solo il JSON richiesto."
         )
 
-        async with httpx.AsyncClient(timeout=float(config.timeout_seconds)) as client:
+        # trust_env=False ensures corporate proxies never intercept local 127.0.0.1/LAN inference
+        async with httpx.AsyncClient(timeout=float(config.timeout_seconds), trust_env=False) as client:
             if config.provider == "ollama":
                 payload = {
                     "model": config.model,

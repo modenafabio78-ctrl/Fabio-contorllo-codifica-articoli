@@ -108,6 +108,8 @@ $BatContent = @"
 chcp 65001 >nul
 title Controllo Codifica Articoli SAP — Portable
 cd /d "%~dp0"
+set NO_PROXY=127.0.0.1,localhost
+set no_proxy=127.0.0.1,localhost
 echo ====================================================================
 echo   CONTROLLO CODIFICA ARTICOLI SAP — VERSIONE 100%% PORTABLE
 echo   Nessuna installazione richiesta. I dati restano sul tuo PC.

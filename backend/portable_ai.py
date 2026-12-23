@@ -317,7 +317,7 @@ class PortableAIManager:
         healthy = False
         if alive:
             try:
-                async with httpx.AsyncClient(timeout=1.5) as client:
+                async with httpx.AsyncClient(timeout=1.5, trust_env=False) as client:
                     r = await client.get(f"http://{self.host}:{self.port}/health")
                     if r.status_code == 200:
                         healthy = True
@@ -331,7 +331,7 @@ class PortableAIManager:
         ollama_detected = False
         ollama_models: list[str] = []
         try:
-            async with httpx.AsyncClient(timeout=1.0) as client:
+            async with httpx.AsyncClient(timeout=1.0, trust_env=False) as client:
                 r = await client.get("http://localhost:11434/api/tags")
                 if r.status_code == 200:
                     ollama_detected = True
@@ -669,7 +669,7 @@ class PortableAIManager:
 
         # Wait up to 90s for large 7B models to load into RAM on slower office disks
         deadline = time.monotonic() + 90.0
-        async with httpx.AsyncClient(timeout=2.0) as client:
+        async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
             while time.monotonic() < deadline:
                 if not self._is_process_alive():
                     err_out = ""
