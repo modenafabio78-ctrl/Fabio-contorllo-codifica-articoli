@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -39,6 +40,15 @@ app = FastAPI(
 state = AppState()
 
 
+@app.middleware("http")
+async def disable_static_cache(request: Request, call_next: Any) -> Any:
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+
 @app.get("/")
 async def serve_index() -> FileResponse:
     return FileResponse(FRONTEND_DIR / "index.html")
@@ -61,6 +71,11 @@ async def get_overview() -> dict[str, Any]:
         "last_config": state.last_config.model_dump(),
         "progress": state.progress,
     }
+
+
+@app.get("/api/progress")
+async def get_progress() -> dict[str, Any]:
+    return dict(state.progress)
 
 
 # =============================================================================
@@ -475,6 +490,57 @@ async def update_dictionary(payload: dict[str, Any]) -> dict[str, Any]:
 # =============================================================================
 # UNIFIED TABLE (STEP 4 — SEMAFORO VERDE/ARANCIO/ROSSO + CLONI AFFIANCATI)
 # =============================================================================
+def _filter_unified_rows(
+    rows: list[dict[str, Any]],
+    traffic_light: Optional[str] = None,
+    prefix: Optional[str] = None,
+    category_id: Optional[str] = None,
+    standard: Optional[str] = None,
+    gruppo_merci: Optional[str] = None,
+    q: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    out = rows
+    if traffic_light and traffic_light != "all":
+        tl_l = traffic_light.strip().lower()
+        out = [r for r in out if r["traffic_light"] == tl_l]
+    if prefix and prefix != "all":
+        p_u = prefix.strip().upper()
+        if p_u == "__NONE__":
+            out = [r for r in out if not (r["prefix"] or "").strip()]
+        else:
+            out = [r for r in out if (r["prefix"] or "").strip().upper() == p_u]
+    if category_id and category_id != "all":
+        c_l = category_id.strip().lower()
+        out = [r for r in out if (r["category_id"] or "").strip().lower() == c_l]
+    if standard and standard != "all":
+        st_u = standard.strip().upper()
+        out = [
+            r for r in out
+            if st_u in [s.strip().upper() for s in (r["standards"] or "").split(",") if s.strip()]
+        ]
+    if gruppo_merci and gruppo_merci != "all":
+        gm_u = gruppo_merci.strip().upper()
+        out = [r for r in out if (r["gruppo_merci"] or "").strip().upper() == gm_u]
+    if q and q.strip():
+        ql = q.strip().lower()
+        out = [
+            r for r in out
+            if ql in (r["materiale"] or "").lower()
+            or ql in (r["descr_materiale"] or "").lower()
+            or ql in (r["company_name"] or "").lower()
+            or ql in (r["fornitori"] or "").lower()
+            or ql in (r["codici_mat_fornitore"] or "").lower()
+            or any(
+                ql in (cl["materiale"] or "").lower()
+                or ql in (cl["descr_materiale"] or "").lower()
+                or ql in (cl["company_name"] or "").lower()
+                or ql in (cl.get("codici_mat_fornitore") or "").lower()
+                for cl in r["clones"]
+            )
+        ]
+    return out
+
+
 @app.get("/api/unified-table")
 async def get_unified_table(
     traffic_light: Optional[str] = None,
@@ -483,6 +549,8 @@ async def get_unified_table(
     standard: Optional[str] = None,
     gruppo_merci: Optional[str] = None,
     q: Optional[str] = None,
+    limit: int = 200,
+    offset: int = 0,
 ) -> dict[str, Any]:
     mats = state.all_materials()
     unified = build_unified_table(
@@ -491,45 +559,75 @@ async def get_unified_table(
         clusters=state.clusters,
         priority_order=state.priority_order,
     )
-    rows = unified["rows"]
+    all_rows = unified["rows"]
 
-    if traffic_light and traffic_light != "all":
-        rows = [r for r in rows if r["traffic_light"] == traffic_light]
-    if prefix and prefix != "all":
-        rows = [r for r in rows if r["prefix"].upper() == prefix.strip().upper()]
-    if category_id and category_id != "all":
-        rows = [r for r in rows if r["category_id"] == category_id]
-    if standard and standard != "all":
-        st_u = standard.strip().upper()
-        rows = [r for r in rows if st_u in [s.strip().upper() for s in r["standards"].split(",") if s.strip()]]
-    if gruppo_merci and gruppo_merci != "all":
-        rows = [r for r in rows if r["gruppo_merci"].upper() == gruppo_merci.strip().upper()]
-    if q and q.strip():
-        ql = q.strip().lower()
-        rows = [
-            r for r in rows
-            if ql in r["materiale"].lower()
-            or ql in r["descr_materiale"].lower()
-            or ql in r["company_name"].lower()
-            or ql in r["fornitori"].lower()
-            or ql in r["codici_mat_fornitore"].lower()
-            or any(
-                ql in cl["materiale"].lower()
-                or ql in cl["descr_materiale"].lower()
-                or ql in cl["company_name"].lower()
-                for cl in r["clones"]
-            )
-        ]
+    # Build facets directly from the unified rows so every dropdown option is guaranteed to match
+    cat_counts = Counter((r["category_id"], r["category_label"]) for r in all_rows)
+    gm_counts = Counter(r["gruppo_merci"].strip() for r in all_rows if (r["gruppo_merci"] or "").strip())
+    std_counts = Counter(
+        s.strip().upper()
+        for r in all_rows
+        for s in (r["standards"] or "").split(",")
+        if s.strip()
+    )
+    prefixes = list(dict.fromkeys((r["prefix"] or "").strip() for r in all_rows if (r["prefix"] or "").strip()))
+
+    # Counts after non-traffic-light filters (so the Green/Orange/Red pills reflect active filters!)
+    non_tl_rows = _filter_unified_rows(
+        all_rows,
+        traffic_light=None,
+        prefix=prefix,
+        category_id=category_id,
+        standard=standard,
+        gruppo_merci=gruppo_merci,
+        q=q,
+    )
+    filtered_counts = {
+        "all": len(non_tl_rows),
+        "green": sum(1 for r in non_tl_rows if r["traffic_light"] == "green"),
+        "orange": sum(1 for r in non_tl_rows if r["traffic_light"] == "orange"),
+        "red": sum(1 for r in non_tl_rows if r["traffic_light"] == "red"),
+    }
+
+    rows = _filter_unified_rows(
+        non_tl_rows,
+        traffic_light=traffic_light,
+    )
+
+    safe_offset = max(0, offset)
+    if limit and limit > 0:
+        safe_limit = min(limit, 2000)
+        page_rows = rows[safe_offset : safe_offset + safe_limit]
+    else:
+        safe_limit = len(rows)
+        page_rows = rows[safe_offset:]
 
     return {
         "priority_order": unified["priority_order"],
         "counts": unified["counts"],
+        "filtered_counts": filtered_counts,
         "total_unfiltered": unified["total_rows"],
         "total_filtered": len(rows),
-        "max_clones": max((len(r["clones"]) for r in rows), default=0),
-        "rows": rows,
-        "facets": state.get_catalog_facets(),
-        "prefixes": list(dict.fromkeys(r["prefix"] for r in unified["rows"] if r["prefix"])),
+        "limit": safe_limit,
+        "offset": safe_offset,
+        "has_more": (safe_offset + len(page_rows)) < len(rows),
+        "max_clones": max((len(r["clones"]) for r in page_rows), default=0),
+        "rows": page_rows,
+        "facets": {
+            "categories": [
+                {"id": cid, "label": label, "count": cnt}
+                for (cid, label), cnt in cat_counts.most_common()
+            ],
+            "gruppi_merci": [
+                {"code": code, "count": cnt}
+                for code, cnt in gm_counts.most_common()
+            ],
+            "standards": [
+                {"code": code, "count": cnt}
+                for code, cnt in std_counts.most_common()
+            ],
+        },
+        "prefixes": prefixes,
     }
 
 
@@ -537,20 +635,56 @@ async def get_unified_table(
 # EXCEL EXPORT
 # =============================================================================
 @app.get("/api/export/excel")
-async def export_excel() -> Response:
+async def export_excel(
+    traffic_light: Optional[str] = None,
+    prefix: Optional[str] = None,
+    category_id: Optional[str] = None,
+    standard: Optional[str] = None,
+    gruppo_merci: Optional[str] = None,
+    q: Optional[str] = None,
+) -> Response:
     mats = state.all_materials()
     if not mats:
         raise HTTPException(status_code=400, detail="Nessun dato da esportare.")
+
+    has_filters = any(
+        v and v != "all"
+        for v in (traffic_light, prefix, category_id, standard, gruppo_merci, q)
+    )
+    filtered_rows_override: Optional[list[dict[str, Any]]] = None
+    if has_filters:
+        unified = build_unified_table(
+            companies=list(state.companies.values()),
+            materials=mats,
+            clusters=state.clusters,
+            priority_order=state.priority_order,
+        )
+        filtered_rows_override = _filter_unified_rows(
+            unified["rows"],
+            traffic_light=traffic_light,
+            prefix=prefix,
+            category_id=category_id,
+            standard=standard,
+            gruppo_merci=gruppo_merci,
+            q=q,
+        )
+
     xlsx_bytes = build_export_workbook(
         companies=list(state.companies.values()),
         materials=mats,
         clusters=state.clusters,
         priority_order=state.priority_order,
+        unified_rows_override=filtered_rows_override,
+    )
+    filename = (
+        "Bonifica_Codifica_Articoli_SAP_Filtrata.xlsx"
+        if has_filters
+        else "Bonifica_Codifica_Articoli_SAP.xlsx"
     )
     return Response(
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": 'attachment; filename="Bonifica_Codifica_Articoli_SAP.xlsx"'},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

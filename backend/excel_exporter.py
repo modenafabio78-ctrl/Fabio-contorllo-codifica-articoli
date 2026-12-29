@@ -73,6 +73,7 @@ def build_export_workbook(
     materials: list[MaterialRecord],
     clusters: list[DuplicateCluster],
     priority_order: list[str],
+    unified_rows_override: list[dict[str, Any]] | None = None,
 ) -> bytes:
     """
     Genera un workbook Excel (.xlsx) professionale multi-foglio:
@@ -86,6 +87,15 @@ def build_export_workbook(
     """
     materials_by_uid = {m.uid: m for m in materials}
     unified = build_unified_table(companies, materials, clusters, priority_order)
+    if unified_rows_override is not None:
+        unified["rows"] = unified_rows_override
+        unified["total_rows"] = len(unified_rows_override)
+        unified["max_clones"] = max((len(r["clones"]) for r in unified_rows_override), default=0)
+        unified["counts"] = {
+            "green": sum(1 for r in unified_rows_override if r["traffic_light"] == "green"),
+            "orange": sum(1 for r in unified_rows_override if r["traffic_light"] == "orange"),
+            "red": sum(1 for r in unified_rows_override if r["traffic_light"] == "red"),
+        }
 
     eliminated_map: dict[str, tuple[str, DuplicateCluster]] = {}
     master_clones: dict[str, list[str]] = {}

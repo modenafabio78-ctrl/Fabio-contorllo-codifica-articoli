@@ -8,6 +8,11 @@
     portableStatus: null,
     selectedWizModelId: "qwen2.5-3b",
     wizPollTimer: null,
+    analyzePollTimer: null,
+    uniOffset: 0,
+    uniTotalFiltered: 0,
+    uniAbortController: null,
+    uniSearchTimer: null,
     activeTab: "companies",
   };
 
@@ -376,12 +381,64 @@
     }
   }
 
+  function renderAiReportBanner(stats) {
+    const banner = $("aiReportBanner");
+    if (!banner) return;
+    if (!stats || !stats.ai_requested) {
+      banner.classList.add("hidden");
+      return;
+    }
+    banner.classList.remove("hidden");
+    const evalN = stats.ai_evaluated_pairs || 0;
+    const confN = stats.ai_confirmed_pairs || 0;
+    const rejN = stats.ai_rejected_pairs || 0;
+    const grayN = stats.ai_discovered_gray_zone || 0;
+    const errN = stats.ai_errors || 0;
+
+    if (errN > 0 && evalN === 0) {
+      banner.className = "ai-status-box err";
+      banner.innerHTML = `<strong>IA Locale non eseguita (0 coppie valutate):</strong> ${esc(stats.ai_error_sample || "Server IA locale non raggiungibile.")}<div class="help" style="margin-top:4px;color:inherit;">Apri Step 2 → <strong>★ Wizard IA Locale Portable</strong> (Passo 3) e clicca <strong>▶ Accendi IA Portable</strong>, poi ripeti l'analisi.</div>`;
+    } else if (errN > 0) {
+      banner.className = "ai-status-box err";
+      banner.innerHTML = `<strong>IA Locale parziale:</strong> ${evalN} coppie valutate (${confN} confermate, ${rejN} scartate), ma ${errN} errori: ${esc(stats.ai_error_sample || "")}`;
+    } else if (evalN === 0) {
+      banner.className = "ai-status-box ok";
+      banner.innerHTML = `<strong>IA Locale connessa e attiva:</strong> nessuna coppia ambigua da valutare con l'IA (i doppioni trovati erano già certezze matematiche 100%, oppure prova ad abbassare leggermente la soglia tecnica).`;
+    } else {
+      banner.className = "ai-status-box ok";
+      const grayBit = grayN > 0 ? ` (di cui <strong>${grayN} nuovi cloni scoperti</strong> nella zona grigia)` : "";
+      banner.innerHTML = `<strong>IA Locale completata:</strong> <strong>${evalN}</strong> coppie valutate • <strong>${confN}</strong> confermate cloni${grayBit} • <strong>${rejN}</strong> falsi positivi scartati dall'IA.`;
+    }
+  }
+
   async function runAnalysis() {
     const btn = $("btnRunAnalysis");
     const statusTxt = $("analyzeStatusText");
+    const progWrap = $("analyzeProgressWrap");
+    const progMsg = $("analyzeProgressMsg");
+    const progPct = $("analyzeProgressPct");
+    const progFill = $("analyzeProgressFill");
+
     btn.disabled = true;
     btn.textContent = "Analisi in corso...";
     statusTxt.textContent = "Ricerca certezze matematiche e confronto tecnico descrizioni...";
+    progWrap.classList.remove("hidden");
+    progMsg.textContent = "Avvio analisi...";
+    progPct.textContent = "5%";
+    progFill.style.width = "5%";
+
+    clearInterval(appState.analyzePollTimer);
+    appState.analyzePollTimer = setInterval(async () => {
+      try {
+        const p = await apiFetch("/api/progress");
+        if (p && p.message) {
+          progMsg.textContent = p.message;
+          const pct = Math.max(0, Math.min(100, Number(p.current) || 0));
+          progPct.textContent = `${pct}%`;
+          progFill.style.width = `${pct}%`;
+        }
+      } catch (_) {}
+    }, 600);
 
     const selectedCats = Array.from(document.querySelectorAll('input[name="filter_cat"]:checked')).map((i) => i.value);
     const selectedGms = Array.from(document.querySelectorAll('input[name="filter_gm"]:checked')).map((i) => i.value);
@@ -410,13 +467,27 @@
         body: JSON.stringify(payload),
       });
       await loadOverview();
-      statusTxt.textContent = `Analisi completata: ${res.clusters.length} cluster individuati su ${res.stats.analyzed_materials} articoli.`;
-      showToast(`Trovati ${res.clusters.length} cluster di doppioni!`, "success");
+      renderAiReportBanner(res.stats);
+      const aiNote = res.stats && res.stats.ai_requested
+        ? (res.stats.ai_errors > 0 && res.stats.ai_evaluated_pairs === 0
+            ? " • ATTENZIONE: IA Locale non raggiungibile!"
+            : ` • IA Locale: ${res.stats.ai_evaluated_pairs} coppie valutate`)
+        : "";
+      statusTxt.textContent = `Analisi completata: ${res.clusters.length} cluster individuati su ${res.stats.analyzed_materials} articoli${aiNote}.`;
+      showToast(
+        res.stats && res.stats.ai_errors > 0 && res.stats.ai_evaluated_pairs === 0
+          ? `Trovati ${res.clusters.length} cluster, ma IA Locale non raggiungibile (vedi avviso rosso).`
+          : `Trovati ${res.clusters.length} cluster di doppioni${aiNote}!`,
+        res.stats && res.stats.ai_errors > 0 && res.stats.ai_evaluated_pairs === 0 ? "error" : "success"
+      );
       switchTab("review");
     } catch (err) {
       statusTxt.textContent = "Errore durante l'analisi.";
       showToast(err.message, "error");
     } finally {
+      clearInterval(appState.analyzePollTimer);
+      appState.analyzePollTimer = null;
+      progWrap.classList.add("hidden");
       btn.disabled = false;
       btn.textContent = "Avvia Analisi Doppioni";
     }
@@ -647,7 +718,7 @@
   // =========================================================================
   // STEP 4: UNIFIED TABLE (SEMAFORO VERDE/ARANCIO/ROSSO + CLONI A DESTRA)
   // =========================================================================
-  async function loadUnifiedTable() {
+  function getUnifiedFilterParams(includePagination = true) {
     const params = new URLSearchParams();
     const tl = $("uniFilterTraffic").value;
     const pref = $("uniFilterPrefix").value;
@@ -662,44 +733,109 @@
     if (std && std !== "all") params.set("standard", std);
     if (gm && gm !== "all") params.set("gruppo_merci", gm);
     if (q) params.set("q", q);
+    if (includePagination) {
+      const lim = Number($("uniPageSize").value) || 200;
+      params.set("limit", String(lim));
+      params.set("offset", String(appState.uniOffset || 0));
+    }
+    return params;
+  }
 
-    const data = await apiFetch(`/api/unified-table?${params.toString()}`);
+  function _syncSelectOptions(sel, defaultLabel, items) {
+    const curVal = sel.value || "all";
+    const sig = JSON.stringify(items);
+    if (sel.dataset.optionsSig !== sig) {
+      sel.innerHTML = `<option value="all">${esc(defaultLabel)}</option>` +
+        items.map((it) => `<option value="${esc(it.value)}">${esc(it.label)}</option>`).join("");
+      sel.dataset.optionsSig = sig;
+    }
+    if (curVal === "all" || items.some((it) => it.value === curVal)) {
+      sel.value = curVal;
+    } else {
+      sel.value = "all";
+    }
+  }
 
-    $("unifiedPriorityLabel").textContent = (data.priority_order || []).join(" → ");
-    $("badgeUnified").textContent = data.total_unfiltered || 0;
+  async function loadUnifiedTable(resetPage = false) {
+    if (resetPage) appState.uniOffset = 0;
 
-    const counts = data.counts || { green: 0, orange: 0, red: 0 };
-    $("tlCountAll").textContent = data.total_unfiltered || 0;
-    $("tlCountGreen").textContent = counts.green || 0;
-    $("tlCountOrange").textContent = counts.orange || 0;
-    $("tlCountRed").textContent = counts.red || 0;
+    if (appState.uniAbortController) {
+      try {
+        appState.uniAbortController.abort();
+      } catch (_) {}
+    }
+    const ctrl = new AbortController();
+    appState.uniAbortController = ctrl;
 
-    document.querySelectorAll(".traffic-pill").forEach((pill) => {
-      pill.classList.toggle("active", pill.dataset.tl === (tl || "all"));
-    });
+    const tl = $("uniFilterTraffic").value || "all";
+    const params = getUnifiedFilterParams(true);
 
-    // Populate dropdown filters preserving current values
-    const prefSel = $("uniFilterPrefix");
-    const curPref = prefSel.value;
-    prefSel.innerHTML = `<option value="all">Prefisso: Tutti</option>` +
-      (data.prefixes || []).map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
-    prefSel.value = curPref || "all";
+    try {
+      const data = await apiFetch(`/api/unified-table?${params.toString()}`, { signal: ctrl.signal });
+      if (appState.uniAbortController !== ctrl) return;
 
-    const catSel = $("uniFilterCategory");
-    const curCat = catSel.value;
-    const cats = (data.facets && data.facets.categories) || [];
-    catSel.innerHTML = `<option value="all">Categoria: Tutte</option>` +
-      cats.map((c) => `<option value="${esc(c.id)}">${esc(c.label)} (${c.count})</option>`).join("");
-    catSel.value = curCat || "all";
+      $("unifiedPriorityLabel").textContent = (data.priority_order || []).join(" → ");
+      $("badgeUnified").textContent = data.total_unfiltered || 0;
 
-    const gmSel = $("uniFilterGm");
-    const curGm = gmSel.value;
-    const gms = (data.facets && data.facets.gruppi_merci) || [];
-    gmSel.innerHTML = `<option value="all">Gruppo Merci: Tutti</option>` +
-      gms.map((g) => `<option value="${esc(g.code)}">${esc(g.code)} (${g.count})</option>`).join("");
-    gmSel.value = curGm || "all";
+      // Show counts reflecting active non-traffic-light filters so pills react visibly to every filter!
+      const fCounts = data.filtered_counts || {
+        all: data.total_unfiltered || 0,
+        green: (data.counts && data.counts.green) || 0,
+        orange: (data.counts && data.counts.orange) || 0,
+        red: (data.counts && data.counts.red) || 0,
+      };
+      $("tlCountAll").textContent = fCounts.all || 0;
+      $("tlCountGreen").textContent = fCounts.green || 0;
+      $("tlCountOrange").textContent = fCounts.orange || 0;
+      $("tlCountRed").textContent = fCounts.red || 0;
 
-    renderUnifiedTable(data.rows || [], data.max_clones || 0);
+      document.querySelectorAll(".traffic-pill").forEach((pill) => {
+        pill.classList.toggle("active", pill.dataset.tl === tl);
+      });
+
+      // Safely sync dropdowns without clobbering active selection
+      _syncSelectOptions(
+        $("uniFilterPrefix"),
+        "Prefisso: Tutti",
+        (data.prefixes || []).map((p) => ({ value: p, label: p }))
+      );
+      _syncSelectOptions(
+        $("uniFilterCategory"),
+        "Categoria: Tutte",
+        ((data.facets && data.facets.categories) || []).map((c) => ({ value: c.id, label: `${c.label} (${c.count})` }))
+      );
+      _syncSelectOptions(
+        $("uniFilterGm"),
+        "Gruppo Merci: Tutti",
+        ((data.facets && data.facets.gruppi_merci) || []).map((g) => ({ value: g.code, label: `${g.code} (${g.count})` }))
+      );
+
+      // Update filtered counter & pagination bar
+      const totalFilt = data.total_filtered || 0;
+      const totalUnfilt = data.total_unfiltered || 0;
+      const shown = (data.rows || []).length;
+      const lim = data.limit || 200;
+      const off = data.offset || 0;
+      appState.uniTotalFiltered = totalFilt;
+
+      const startIdx = totalFilt > 0 ? off + 1 : 0;
+      const endIdx = off + shown;
+      $("uniFilteredInfo").textContent =
+        totalFilt === totalUnfilt
+          ? `Visualizzati ${startIdx}–${endIdx} di ${totalFilt} articoli`
+          : `Filtro attivo: visualizzati ${startIdx}–${endIdx} di ${totalFilt} articoli filtrati (su ${totalUnfilt} totali)`;
+
+      const curPage = Math.floor(off / Math.max(1, lim)) + 1;
+      const totalPages = Math.max(1, Math.ceil(totalFilt / Math.max(1, lim)));
+      $("uniPageIndicator").textContent = `Pag. ${curPage} / ${totalPages}`;
+      $("btnUniPrev").disabled = off <= 0;
+      $("btnUniNext").disabled = !data.has_more;
+
+      renderUnifiedTable(data.rows || [], data.max_clones || 0);
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      showToast(`Errore caricamento Tabella Unificata: ${err.message}`, "error");
+    }
   }
 
   function renderUnifiedTable(rows, maxClones) {
@@ -852,6 +988,12 @@
     window.location.href = "/api/export/excel";
   }
 
+  function triggerExportExcelFiltered() {
+    const params = getUnifiedFilterParams(false);
+    const qs = params.toString();
+    window.location.href = qs ? `/api/export/excel?${qs}` : "/api/export/excel";
+  }
+
   // =========================================================================
   // EVENT BINDINGS
   // =========================================================================
@@ -864,20 +1006,37 @@
     $("btnGoToUnified").addEventListener("click", () => switchTab("unified"));
     $("btnExportHeader").addEventListener("click", triggerExportExcel);
     $("btnExportUnified").addEventListener("click", triggerExportExcel);
+    $("btnExportUnifiedFiltered").addEventListener("click", triggerExportExcelFiltered);
 
-    // Unified table traffic-light pills & multi-filters
+    // Unified table traffic-light pills, multi-filters & pagination
     document.querySelectorAll(".traffic-pill").forEach((pill) => {
       pill.addEventListener("click", () => {
         $("uniFilterTraffic").value = pill.dataset.tl;
-        loadUnifiedTable();
+        loadUnifiedTable(true);
       });
     });
-    $("uniFilterTraffic").addEventListener("change", loadUnifiedTable);
-    $("uniFilterPrefix").addEventListener("change", loadUnifiedTable);
-    $("uniFilterCategory").addEventListener("change", loadUnifiedTable);
-    $("uniFilterStandard").addEventListener("change", loadUnifiedTable);
-    $("uniFilterGm").addEventListener("change", loadUnifiedTable);
-    $("uniSearch").addEventListener("input", loadUnifiedTable);
+    $("uniFilterTraffic").addEventListener("change", () => loadUnifiedTable(true));
+    $("uniFilterPrefix").addEventListener("change", () => loadUnifiedTable(true));
+    $("uniFilterCategory").addEventListener("change", () => loadUnifiedTable(true));
+    $("uniFilterStandard").addEventListener("change", () => loadUnifiedTable(true));
+    $("uniFilterGm").addEventListener("change", () => loadUnifiedTable(true));
+    $("uniSearch").addEventListener("input", () => {
+      clearTimeout(appState.uniSearchTimer);
+      appState.uniSearchTimer = setTimeout(() => loadUnifiedTable(true), 220);
+    });
+    $("uniPageSize").addEventListener("change", () => loadUnifiedTable(true));
+    $("btnUniPrev").addEventListener("click", () => {
+      const lim = Number($("uniPageSize").value) || 200;
+      appState.uniOffset = Math.max(0, appState.uniOffset - lim);
+      loadUnifiedTable(false);
+    });
+    $("btnUniNext").addEventListener("click", () => {
+      const lim = Number($("uniPageSize").value) || 200;
+      if (appState.uniOffset + lim < appState.uniTotalFiltered) {
+        appState.uniOffset += lim;
+        loadUnifiedTable(false);
+      }
+    });
     $("btnResetUniFilters").addEventListener("click", () => {
       $("uniFilterTraffic").value = "all";
       $("uniFilterPrefix").value = "all";
@@ -885,7 +1044,7 @@
       $("uniFilterStandard").value = "all";
       $("uniFilterGm").value = "all";
       $("uniSearch").value = "";
-      loadUnifiedTable();
+      loadUnifiedTable(true);
     });
 
     // Upload company pair
@@ -1119,8 +1278,14 @@
     const sumEl = $("portableSummaryText");
     if (isRunning) {
       sumEl.innerHTML = `<span class="tl-badge tl-badge-green">ACCESA</span> Modello <code>${esc(srv.active_model)}</code> attivo su <code>${esc(srv.base_url)}</code>`;
+      $("aiProvider").value = "openai_compatible";
+      $("aiBaseUrl").value = srv.base_url;
+      if (srv.active_model) $("aiModel").value = srv.active_model;
     } else if (hasEngine && hasModel) {
       sumEl.innerHTML = `<span class="tl-badge tl-badge-orange">PRONTA (Spenta)</span> ${models.length} modello/i .gguf in <code>ai_locale/models</code>. Premi "Accendi IA Portable".`;
+      if (models[0] && models[0].filename) {
+        $("aiModel").value = models[0].filename;
+      }
     } else if (hasEngine && !hasModel) {
       sumEl.innerHTML = `<span class="tl-badge tl-badge-green">Motore IA Già Pronto</span> Manca solo il modello <code>.gguf</code>: clicca <strong>"★ Wizard IA Locale Portable"</strong> per scaricarlo o selezionarlo da disco.`;
     } else if (st.ollama && st.ollama.detected) {

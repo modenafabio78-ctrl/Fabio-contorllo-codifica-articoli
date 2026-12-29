@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Controllo Codifica Articoli SAP — Deduplicazione Locale</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%231d4ed8'><rect x='2' y='2' width='8' height='8' rx='2'/><rect x='14' y='2' width='8' height='8' rx='2'/><rect x='14' y='14' width='8' height='8' rx='2'/></svg>" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261229" />
 </head>
 <body>
   <header class="topbar">
@@ -379,7 +379,18 @@
       </div>
 
       <div class="action-bar mt-16">
-        <div id="analyzeStatusText" class="muted">Pronto per avviare la ricerca doppioni.</div>
+        <div style="flex:1; min-width:260px;">
+          <div id="analyzeStatusText" class="muted">Pronto per avviare la ricerca doppioni.</div>
+          <div id="analyzeProgressWrap" class="wiz-progress-wrap hidden" style="margin-top:8px;">
+            <div class="wiz-progress-top">
+              <span id="analyzeProgressMsg">Elaborazione...</span>
+              <strong id="analyzeProgressPct">0%</strong>
+            </div>
+            <div class="progress-bar-bg">
+              <div id="analyzeProgressFill" class="progress-bar-fill" style="width: 0%"></div>
+            </div>
+          </div>
+        </div>
         <button type="button" id="btnRunAnalysis" class="btn btn-primary btn-lg">
           Avvia Analisi Doppioni
         </button>
@@ -390,6 +401,8 @@
     <!-- TAB 3: REVISIONE CLUSTER DI DOPPIONI                            -->
     <!-- =============================================================== -->
     <section id="tab-review" class="tab-panel">
+      <div id="aiReportBanner" class="ai-status-box hidden" style="margin-bottom:14px;"></div>
+
       <div class="card">
         <div class="review-toolbar">
           <div class="filter-group">
@@ -451,8 +464,11 @@
             </p>
           </div>
           <div class="btn-row">
+            <button type="button" id="btnExportUnifiedFiltered" class="btn btn-secondary">
+              Esporta Solo Filtrati (.xlsx)
+            </button>
             <button type="button" id="btnExportUnified" class="btn btn-primary">
-              Esporta Excel Unificato (.xlsx)
+              Esporta Excel Completo (.xlsx)
             </button>
           </div>
         </div>
@@ -500,6 +516,21 @@
           </select>
           <input id="uniSearch" type="search" placeholder="Cerca codice, descrizione, fornitore o clone..." />
           <button type="button" id="btnResetUniFilters" class="btn btn-secondary btn-sm">Azzera Filtri</button>
+        </div>
+
+        <!-- Barra risultati filtrati + paginazione -->
+        <div class="unified-pagination mt-12">
+          <div id="uniFilteredInfo" class="help">Visualizzati 0 articoli.</div>
+          <div class="btn-row">
+            <select id="uniPageSize" title="Righe per pagina">
+              <option value="100">100 / pagina</option>
+              <option value="200" selected>200 / pagina</option>
+              <option value="500">500 / pagina</option>
+            </select>
+            <button type="button" id="btnUniPrev" class="btn btn-secondary btn-sm" disabled>◀ Precedente</button>
+            <span id="uniPageIndicator" class="help">Pag. 1 / 1</span>
+            <button type="button" id="btnUniNext" class="btn btn-secondary btn-sm" disabled>Successiva ▶</button>
+          </div>
         </div>
       </div>
 
@@ -700,6 +731,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20261229"></script>
 </body>
 </html>

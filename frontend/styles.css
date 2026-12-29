@@ -1050,6 +1050,16 @@ select:focus {
   min-width: 220px;
 }
 
+.unified-pagination {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
 .unified-table-wrap {
   overflow-x: auto;
   max-height: 68vh;

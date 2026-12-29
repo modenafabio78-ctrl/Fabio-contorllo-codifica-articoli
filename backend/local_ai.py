@@ -212,28 +212,32 @@ class LocalAIClient:
                     "model": config.model,
                     "stream": False,
                     "format": "json",
-                    "options": {"temperature": config.temperature},
+                    "options": {"temperature": config.temperature, "num_predict": 256},
                     "messages": [
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": user_prompt},
                     ],
                 }
                 resp = await client.post(f"{url}/api/chat", json=payload)
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Ollama HTTP {resp.status_code}: {resp.text[:200]}")
                 raw_content = resp.json().get("message", {}).get("content", "")
             else:
                 endpoint = url if url.endswith("/v1") else f"{url}/v1"
                 payload = {
-                    "model": config.model,
+                    "model": config.model or "local-model",
                     "temperature": config.temperature,
+                    "max_tokens": 256,
                     "messages": [
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": user_prompt},
                     ],
                 }
                 resp = await client.post(f"{endpoint}/chat/completions", json=payload)
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Server IA HTTP {resp.status_code}: {resp.text[:200]}")
                 choices = resp.json().get("choices", [])
-                raw_content = choices[0].get("message", {}).get("content", "") if choices else ""
+                msg = choices[0].get("message", {}) if choices else {}
+                raw_content = (msg.get("content") or msg.get("reasoning_content") or "").strip()
 
         return parse_ai_json_response(raw_content)

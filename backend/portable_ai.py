@@ -642,7 +642,7 @@ class PortableAIManager:
             "--model", chosen["path"],
             "--host", self.host,
             "--port", str(self.port),
-            "--ctx-size", "4096",
+            "--ctx-size", "2048",
             "--threads", str(threads),
         ]
 
@@ -654,15 +654,26 @@ class PortableAIManager:
         if platform.system() == "Windows":
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+        # IMPORTANT: Never use stderr=subprocess.PIPE without continuously draining it!
+        # On Windows, llama-server writes >4 KB of startup logs to stderr, filling the OS pipe
+        # buffer and permanently deadlocking the process. Always redirect to a log file instead.
+        log_path = self.ai_root / "llama_server.log"
+        self.ai_root.mkdir(parents=True, exist_ok=True)
+        self._log_file_handle = open(log_path, "wb")
+
         try:
             self.process = subprocess.Popen(
                 cmd,
                 cwd=str(engine_bin.parent),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stdout=self._log_file_handle,
+                stderr=subprocess.STDOUT,
                 creationflags=creation_flags,
             )
         except Exception as exc:
+            try:
+                self._log_file_handle.close()
+            except Exception:
+                pass
             self.server_state = "error"
             self.server_error = str(exc)
             raise ValueError(f"Impossibile avviare llama-server: {exc}") from exc
@@ -673,11 +684,11 @@ class PortableAIManager:
             while time.monotonic() < deadline:
                 if not self._is_process_alive():
                     err_out = ""
-                    if self.process and self.process.stderr:
-                        try:
-                            err_out = self.process.stderr.read().decode("utf-8", errors="ignore")[-450:]
-                        except Exception:
-                            pass
+                    try:
+                        if log_path.exists():
+                            err_out = log_path.read_text(encoding="utf-8", errors="ignore")[-500:].strip()
+                    except Exception:
+                        pass
                     self.server_state = "error"
                     self.server_error = err_out or (
                         "Il processo llama-server si è chiuso inaspettatamente "
@@ -710,5 +721,12 @@ class PortableAIManager:
                 pass
             finally:
                 self.process = None
+        fh = getattr(self, "_log_file_handle", None)
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+            self._log_file_handle = None
         self.server_state = "stopped"
         self.active_model_filename = ""

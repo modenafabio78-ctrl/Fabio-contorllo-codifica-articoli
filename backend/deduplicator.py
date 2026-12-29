@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from backend.domain_engine import DomainEngine
 from backend.local_ai import LocalAIClient
@@ -131,13 +131,19 @@ class DeduplicationEngine:
         company_priorities = {c.id: c.priority for c in companies}
 
         pair_matches_map: dict[tuple[str, str], PairMatch] = {}
-        stats = {
+        gray_zone_map: dict[tuple[str, str], PairMatch] = {}
+        stats: dict[str, Any] = {
             "analyzed_materials": len(filtered),
             "math_pairs": 0,
             "code_pairs": 0,
             "technical_pairs": 0,
+            "ai_requested": bool(config.run_local_ai and config.local_ai.enabled),
             "ai_evaluated_pairs": 0,
+            "ai_confirmed_pairs": 0,
             "ai_rejected_pairs": 0,
+            "ai_discovered_gray_zone": 0,
+            "ai_errors": 0,
+            "ai_error_sample": "",
         }
 
         if progress_cb:
@@ -226,20 +232,17 @@ class DeduplicationEngine:
                 if len(cat_items) < 2:
                     continue
                 if len(cat_items) <= 250:
-                    # Exact all-pairs within small/medium category
                     for i in range(len(cat_items)):
                         for j in range(i + 1, len(cat_items)):
                             a, b = cat_items[i], cat_items[j]
                             if self._can_pair(a, b, config):
                                 candidate_pairs.add(self._pair_key(a.uid, b.uid))
                 else:
-                    # Scalable token-based blocking for large catalogs (10k+ items)
                     inv_index: dict[str, list[str]] = defaultdict(list)
                     for m in cat_items:
                         for tok in set(m.attributes.tokens):
                             if len(tok) >= 2:
                                 inv_index[tok].append(m.uid)
-                    # Ignore ultra-common tokens (>40% of category) to keep blocking crisp
                     max_bucket = max(40, int(len(cat_items) * 0.35))
                     for tok, uids in inv_index.items():
                         if 2 <= len(uids) <= max_bucket:
@@ -249,6 +252,7 @@ class DeduplicationEngine:
                                     if self._can_pair(materials_by_uid[ua], materials_by_uid[ub], config):
                                         candidate_pairs.add(self._pair_key(ua, ub))
 
+            gray_floor = max(58.0, config.technical_threshold - 16.0)
             for pk in candidate_pairs:
                 if pk in pair_matches_map:
                     continue
@@ -267,41 +271,82 @@ class DeduplicationEngine:
                         conflicts=conflicts,
                     )
                     stats["technical_pairs"] += 1
+                elif config.run_local_ai and config.local_ai.enabled and not conflicts and score >= gray_floor:
+                    # Borderline synonym/abbreviation candidates for Local AI discovery!
+                    gray_zone_map[pk] = PairMatch(
+                        uid_a=pk[0],
+                        uid_b=pk[1],
+                        match_type="technical_semantic",
+                        score=score,
+                        reasons=reasons,
+                        conflicts=conflicts,
+                    )
 
-        # --- LIVELLO 3: VERIFICA OPZIONALE CON IA LOCALE (OLLAMA / LM STUDIO) ---
+        # --- LIVELLO 3: VERIFICA OPZIONALE CON IA LOCALE (PORTABLE / OLLAMA / LM STUDIO) ---
         if config.run_local_ai and config.local_ai.enabled:
-            non_math_keys = [
-                pk for pk, pm in pair_matches_map.items()
-                if pm.match_type != "math_supplier"
-            ]
-            # Sort by score descending so highest-value candidates are evaluated first
-            non_math_keys.sort(key=lambda pk: pair_matches_map[pk].score, reverse=True)
-            to_eval = non_math_keys[: config.local_ai.max_pairs]
+            if progress_cb:
+                progress_cb("Verifica connessione al server IA Locale...", 50, 100)
+            conn = await self.ai_client.test_connection(
+                provider=config.local_ai.provider,
+                base_url=config.local_ai.base_url,
+                strict_local_only=config.local_ai.strict_local_only,
+            )
+            if not conn.get("ok"):
+                stats["ai_errors"] += 1
+                stats["ai_error_sample"] = conn.get("message") or "Server IA locale non raggiungibile."
+            else:
+                non_math_keys = [
+                    pk for pk, pm in pair_matches_map.items()
+                    if pm.match_type != "math_supplier"
+                ]
+                non_math_keys.sort(key=lambda pk: pair_matches_map[pk].score, reverse=True)
 
-            total_ai = len(to_eval)
-            for idx, pk in enumerate(to_eval, 1):
-                if progress_cb:
-                    pct = 55 + int((idx / max(1, total_ai)) * 40)
-                    progress_cb(f"Verifica IA Locale ({idx}/{total_ai})...", pct, 100)
-                pm = pair_matches_map[pk]
-                a = materials_by_uid[pk[0]]
-                b = materials_by_uid[pk[1]]
-                try:
-                    ai_res = await self.ai_client.evaluate_pair(a, b, config.local_ai)
-                    stats["ai_evaluated_pairs"] += 1
-                    pm.ai_verdict = ai_res["is_duplicate"]
-                    pm.ai_confidence = ai_res["confidence"]
-                    pm.ai_reason = ai_res["reason"]
-                    pm.ai_differences = ai_res["differences"]
-                    pm.match_type = "ai_verified"
-                    if ai_res["is_duplicate"]:
-                        pm.score = round(0.35 * pm.score + 0.65 * float(ai_res["confidence"]), 1)
-                        pm.reasons.append(f"IA Locale: {ai_res['reason']}")
-                    else:
-                        stats["ai_rejected_pairs"] += 1
-                        pm.conflicts.append(f"IA Locale (NON clone): {ai_res['reason']}")
-                except Exception as exc:
-                    pm.reasons.append(f"Avviso IA locale non eseguita: {exc}")
+                gray_keys = sorted(gray_zone_map.keys(), key=lambda pk: gray_zone_map[pk].score, reverse=True)
+                # Evaluate technical candidates first, then use remaining budget on gray-zone discovery
+                combined_eval: list[tuple[tuple[str, str], bool]] = [
+                    (pk, False) for pk in non_math_keys
+                ] + [
+                    (pk, True) for pk in gray_keys
+                ]
+                to_eval = combined_eval[: config.local_ai.max_pairs]
+
+                total_ai = len(to_eval)
+                consecutive_errors = 0
+                for idx, (pk, is_gray) in enumerate(to_eval, 1):
+                    if progress_cb:
+                        pct = 55 + int((idx / max(1, total_ai)) * 40)
+                        progress_cb(f"Verifica IA Locale ({idx}/{total_ai})...", pct, 100)
+                    pm = gray_zone_map[pk] if is_gray else pair_matches_map[pk]
+                    a = materials_by_uid[pk[0]]
+                    b = materials_by_uid[pk[1]]
+                    try:
+                        ai_res = await self.ai_client.evaluate_pair(a, b, config.local_ai)
+                        consecutive_errors = 0
+                        stats["ai_evaluated_pairs"] += 1
+                        pm.ai_verdict = ai_res["is_duplicate"]
+                        pm.ai_confidence = ai_res["confidence"]
+                        pm.ai_reason = ai_res["reason"]
+                        pm.ai_differences = ai_res["differences"]
+                        pm.match_type = "ai_verified"
+                        if ai_res["is_duplicate"]:
+                            stats["ai_confirmed_pairs"] += 1
+                            pm.score = round(0.30 * pm.score + 0.70 * float(ai_res["confidence"]), 1)
+                            pm.reasons.insert(0, f"IA Locale: {ai_res['reason']}")
+                            if is_gray and ai_res["confidence"] >= 70:
+                                pair_matches_map[pk] = pm
+                                stats["ai_discovered_gray_zone"] += 1
+                        else:
+                            stats["ai_rejected_pairs"] += 1
+                            pm.conflicts.append(f"IA Locale (NON clone): {ai_res['reason']}")
+                    except Exception as exc:
+                        stats["ai_errors"] += 1
+                        if not stats["ai_error_sample"]:
+                            stats["ai_error_sample"] = str(exc)
+                        consecutive_errors += 1
+                        if not is_gray:
+                            pm.conflicts.append(f"IA locale non riuscita: {exc}")
+                        if consecutive_errors >= 3:
+                            break
 
         # --- LIVELLO 4: CLUSTERING UNION-FIND + ELEZIONE MASTER PER PRIORITÀ ---
         if progress_cb:

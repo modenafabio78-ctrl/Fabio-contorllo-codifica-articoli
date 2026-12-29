@@ -237,3 +237,93 @@ def test_single_cluster_local_ai_verification(monkeypatch) -> None:
     assert "G3/4 BSP" in (updated["ai_summary"] or "")
     state.clear_all()
 
+
+def test_step4_pagination_filtered_counts_and_filtered_excel_export() -> None:
+    client.post("/api/companies/load-demo")
+    client.post("/api/analyze", json={
+        "priority_order": ["A.", "11", "I", "W"],
+        "enable_math_supplier": True,
+        "enable_technical_matching": True,
+    })
+
+    # Pagination check (limit=5, offset=0 then offset=5)
+    p1 = client.get("/api/unified-table?limit=5&offset=0").json()
+    p2 = client.get("/api/unified-table?limit=5&offset=5").json()
+    assert len(p1["rows"]) == 5
+    assert p1["has_more"] is True
+    assert p1["rows"][0]["materiale"] != p2["rows"][0]["materiale"]
+
+    # Filtered counts react to non-traffic-light filters (e.g. standard=CLAMP)
+    cl_res = client.get("/api/unified-table?standard=CLAMP").json()
+    assert cl_res["filtered_counts"]["all"] == cl_res["total_filtered"]
+    assert cl_res["filtered_counts"]["all"] < cl_res["total_unfiltered"]
+
+    # Filtered Excel export exports only filtered rows on Tabella_Unificata
+    exp = client.get("/api/export/excel?traffic_light=red&standard=CLAMP")
+    assert exp.status_code == 200
+    assert "Filtrata" in exp.headers.get("content-disposition", "")
+    wb = openpyxl.load_workbook(io.BytesIO(exp.content))
+    ws_uni = wb["Tabella_Unificata"]
+    assert ws_uni.max_row == 2  # Header + 1 matching row (A.100055000010)
+    state.clear_all()
+
+
+def test_level3_local_ai_preflight_and_stats_reporting(monkeypatch) -> None:
+    client.post("/api/companies/load-demo")
+
+    # 1. When AI server is unreachable -> fast pre-flight failure reported clearly in stats!
+    async def fake_conn_fail(provider, base_url, strict_local_only=True):
+        return {"ok": False, "models": [], "message": "Server IA spento su 127.0.0.1:1234"}
+
+    monkeypatch.setattr(state.ai_client, "test_connection", fake_conn_fail)
+    r_fail = client.post("/api/analyze", json={
+        "priority_order": ["A.", "11", "I", "W"],
+        "run_local_ai": True,
+        "local_ai": {
+            "enabled": True,
+            "provider": "openai_compatible",
+            "base_url": "http://127.0.0.1:1234/v1",
+            "model": "qwen2.5-3b-instruct-q4_k_m.gguf",
+        },
+    })
+    assert r_fail.status_code == 200
+    st_fail = r_fail.json()["stats"]
+    assert st_fail["ai_requested"] is True
+    assert st_fail["ai_evaluated_pairs"] == 0
+    assert st_fail["ai_errors"] == 1
+    assert "Server IA spento" in st_fail["ai_error_sample"]
+
+    # 2. When AI server is reachable -> evaluates pairs and reports confirmed count!
+    async def fake_conn_ok(provider, base_url, strict_local_only=True):
+        return {"ok": True, "models": ["qwen2.5-3b"], "message": "OK"}
+
+    async def fake_eval_ok(a, b, cfg):
+        return {
+            "is_duplicate": True,
+            "confidence": 94,
+            "reason": "Confermato da IA locale",
+            "differences": "Nessuna",
+        }
+
+    monkeypatch.setattr(state.ai_client, "test_connection", fake_conn_ok)
+    monkeypatch.setattr(state.ai_client, "evaluate_pair", fake_eval_ok)
+
+    r_ok = client.post("/api/analyze", json={
+        "priority_order": ["A.", "11", "I", "W"],
+        "run_local_ai": True,
+        "local_ai": {
+            "enabled": True,
+            "provider": "openai_compatible",
+            "base_url": "http://127.0.0.1:1234/v1",
+            "model": "qwen2.5-3b",
+            "max_pairs": 10,
+        },
+    })
+    assert r_ok.status_code == 200
+    st_ok = r_ok.json()["stats"]
+    assert st_ok["ai_errors"] == 0
+    assert st_ok["ai_evaluated_pairs"] >= 1
+    assert st_ok["ai_confirmed_pairs"] >= 1
+    state.clear_all()
+
+
