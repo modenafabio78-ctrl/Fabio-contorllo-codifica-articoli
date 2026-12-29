@@ -689,6 +689,13 @@ async def export_excel(
             q=q,
         )
 
+    t0 = time.monotonic()
+    mode_lbl = (
+        f"FILTRATO ({len(filtered_rows_override)} righe)"
+        if filtered_rows_override is not None
+        else f"COMPLETO ({len(mats)} articoli)"
+    )
+    print(f"[EXPORT EXCEL] Avvio generazione {mode_lbl}...", flush=True)
     try:
         xlsx_bytes = await asyncio.to_thread(
             build_export_workbook,
@@ -699,10 +706,17 @@ async def export_excel(
             unified_rows_override=filtered_rows_override,
         )
     except Exception as exc:
+        print(f"[EXPORT EXCEL] ERRORE: {exc}", flush=True)
         raise HTTPException(
             status_code=500,
             detail=f"Errore durante la generazione del file Excel: {exc}",
         ) from exc
+
+    elapsed = time.monotonic() - t0
+    print(
+        f"[EXPORT EXCEL] Completato {mode_lbl} in {elapsed:.2f}s ({len(xlsx_bytes) // 1024} KB)",
+        flush=True,
+    )
 
     filename = (
         "Bonifica_Codifica_Articoli_SAP_Filtrata.xlsx"

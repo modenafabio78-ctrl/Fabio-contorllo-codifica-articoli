@@ -13,6 +13,7 @@
     uniTotalFiltered: 0,
     uniAbortController: null,
     uniSearchTimer: null,
+    exportInFlight: false,
     activeTab: "companies",
   };
 
@@ -1074,17 +1075,44 @@
   }
 
   // =========================================================================
-  // EXPORT EXCEL & FILE DOWNLOAD HELPER (FETCH + BLOB CON FEEDBACK & ERRORI)
+  // EXPORT EXCEL & FILE DOWNLOAD HELPER (FETCH + BLOB CON TIMER LIVE & LOCK)
   // =========================================================================
   async function downloadBinaryFile(url, defaultFilename, btn, loadingLabel) {
-    const origText = btn ? btn.textContent : "";
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = loadingLabel || "Generazione file...";
+    if (appState.exportInFlight) {
+      showToast("Esportazione già in corso, attendi il completamento...", "info");
+      return;
     }
+    appState.exportInFlight = true;
+
+    const allExportBtns = [
+      $("btnExportHeader"),
+      $("btnExportUnified"),
+      $("btnExportUnifiedFiltered"),
+      $("btnExportSession"),
+    ].filter(Boolean);
+    const savedStates = allExportBtns.map((b) => ({
+      el: b,
+      text: b.textContent,
+    }));
+
+    allExportBtns.forEach((b) => {
+      b.disabled = true;
+    });
+
+    const baseLbl = loadingLabel || "Generazione file...";
+    const tStart = Date.now();
+    if (btn) btn.textContent = `${baseLbl} (0s)`;
+    const tickTimer = setInterval(() => {
+      const secs = Math.max(1, Math.floor((Date.now() - tStart) / 1000));
+      if (btn) btn.textContent = `${baseLbl} (${secs}s)`;
+    }, 1000);
+
+    const ctrl = new AbortController();
+    const timeoutId = setTimeout(() => ctrl.abort(), 180000);
+
     showToast("Generazione file in corso, attendi qualche secondo...", "info");
     try {
-      const resp = await fetch(url, { cache: "no-store" });
+      const resp = await fetch(url, { cache: "no-store", signal: ctrl.signal });
       if (!resp.ok) {
         let detail = `Errore HTTP ${resp.status}`;
         try {
@@ -1118,12 +1146,23 @@
         : `${Math.max(1, Math.round(blob.size / 1024))} KB`;
       showToast(`File scaricato: ${filename} (${sizeLabel})`, "success");
     } catch (err) {
-      showToast(`Esportazione fallita: ${err.message}`, "error");
+      const msg = err && err.name === "AbortError"
+        ? "Tempo massimo superato (180s). Riprova o usa i filtri prima di esportare."
+        : (err && err.message) || String(err);
+      showToast(`Esportazione fallita: ${msg}`, "error");
     } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = origText;
-      }
+      clearInterval(tickTimer);
+      clearTimeout(timeoutId);
+      appState.exportInFlight = false;
+      const hasData = !!(appState.overview && appState.overview.summary && appState.overview.summary.total_materials > 0);
+      savedStates.forEach(({ el, text }) => {
+        el.textContent = text;
+        if (el.id === "btnExportHeader" || el.id === "btnExportSession") {
+          el.disabled = !hasData;
+        } else {
+          el.disabled = false;
+        }
+      });
     }
   }
 
