@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import os
+import platform
+import subprocess
 import time
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -70,6 +74,7 @@ async def get_overview() -> dict[str, Any]:
         "priority_order": state.priority_order,
         "last_config": state.last_config.model_dump(),
         "progress": state.progress,
+        "persistence": state.get_persistence_info(),
     }
 
 
@@ -145,6 +150,7 @@ async def update_company(company_id: str, req: CompanyUpdateRequest) -> dict[str
     if req.priority is not None:
         comp.priority = req.priority
     state.re_elect_all_masters(respect_manual=True)
+    state.save_session()
     return {"company": comp.model_dump(), "overview": await get_overview()}
 
 
@@ -157,7 +163,7 @@ async def delete_company(company_id: str) -> dict[str, Any]:
 
 @app.post("/api/companies/load-demo")
 async def load_demo_dataset() -> dict[str, Any]:
-    state.clear_all()
+    state.clear_all(persist=False)
     demo_pairs = generate_demo_company_pairs()
     for pair in demo_pairs:
         comp_id = state.new_company_id()
@@ -174,7 +180,8 @@ async def load_demo_dataset() -> dict[str, Any]:
             domain_engine=state.domain_engine,
             include_orphans=True,
         )
-        state.add_company(summary, materials)
+        state.add_company(summary, materials, persist=False)
+    state.save_session()
     return {"ok": True, "overview": await get_overview()}
 
 
@@ -192,6 +199,7 @@ async def set_priority_order(req: PriorityOrderRequest) -> dict[str, Any]:
     state.priority_order = cleaned
     state.last_config.priority_order = list(cleaned)
     state.re_elect_all_masters(respect_manual=True)
+    state.save_session()
     return {"priority_order": state.priority_order, "overview": await get_overview()}
 
 
@@ -301,6 +309,7 @@ async def run_analysis(config: AnalysisConfig) -> dict[str, Any]:
         )
         state.clusters = clusters
         state.last_stats = stats
+        state.save_session()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
@@ -310,6 +319,7 @@ async def run_analysis(config: AnalysisConfig) -> dict[str, Any]:
         "summary": state.get_dashboard_summary(),
         "stats": stats,
         "clusters": _serialize_clusters(state.clusters),
+        "persistence": state.get_persistence_info(),
     }
 
 
@@ -405,7 +415,8 @@ async def update_cluster_decision(cluster_id: str, req: ClusterDecisionRequest) 
             cl.member_uids = [u for u in cl.member_uids if u != req.remove_member_uid]
             if len(cl.member_uids) < 2:
                 state.clusters = [c for c in state.clusters if c.cluster_id != cluster_id]
-                return {"removed": True, "summary": state.get_dashboard_summary()}
+                state.save_session()
+                return {"removed": True, "summary": state.get_dashboard_summary(), "persistence": state.get_persistence_info()}
             if cl.master_uid == req.remove_member_uid:
                 cl.manual_master_override = False
                 state.re_elect_all_masters(respect_manual=True)
@@ -419,9 +430,11 @@ async def update_cluster_decision(cluster_id: str, req: ClusterDecisionRequest) 
     if req.status:
         cl.status = req.status
 
+    state.save_session()
     return {
         "cluster": _serialize_clusters([cl])[0],
         "summary": state.get_dashboard_summary(),
+        "persistence": state.get_persistence_info(),
     }
 
 
@@ -438,9 +451,11 @@ async def verify_single_cluster_ai(cluster_id: str, ai_config: LocalAIConfig) ->
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Errore verifica IA Locale: {exc}") from exc
+    state.save_session()
     return {
         "cluster": _serialize_clusters([updated])[0],
         "summary": state.get_dashboard_summary(),
+        "persistence": state.get_persistence_info(),
     }
 
 
@@ -464,9 +479,12 @@ async def bulk_decision(req: BulkDecisionRequest) -> dict[str, Any]:
             if cl.status in ("approved", "rejected"):
                 cl.status = "pending_review"
                 changed += 1
+    if changed > 0:
+        state.save_session()
     return {
         "changed": changed,
         "summary": state.get_dashboard_summary(),
+        "persistence": state.get_persistence_info(),
     }
 
 
@@ -484,7 +502,8 @@ async def update_dictionary(payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Campo 'abbreviations' non valido.")
     saved = state.domain_engine.save_dictionary(payload)
     state.re_extract_all_attributes()
-    return {"ok": True, "dictionary": saved, "facets": state.get_catalog_facets()}
+    state.save_session()
+    return {"ok": True, "dictionary": saved, "facets": state.get_catalog_facets(), "persistence": state.get_persistence_info()}
 
 
 # =============================================================================
@@ -808,4 +827,60 @@ async def portable_ai_self_test(req: PortableSelfTestRequest) -> dict[str, Any]:
         }
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Test IA locale fallito: {exc}") from exc
+
+
+# =============================================================================
+# SESSION PERSISTENCE & BACKUP (SOPRAVVIVE A RIAVVII E AGGIORNAMENTI ZIP)
+# =============================================================================
+@app.get("/api/session/info")
+async def get_session_info() -> dict[str, Any]:
+    return state.get_persistence_info()
+
+
+@app.get("/api/session/export")
+async def export_session_backup() -> Response:
+    if not state.companies and not state.clusters:
+        raise HTTPException(status_code=400, detail="Nessuna sessione da salvare: carica prima almeno un'azienda.")
+    gz_bytes = state.export_session_bytes()
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    filename = f"Sessione_Controllo_Codifica_{stamp}.codifica.json.gz"
+    return Response(
+        content=gz_bytes,
+        media_type="application/gzip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/session/import")
+async def import_session_backup(session_file: UploadFile = File(...)) -> dict[str, Any]:
+    raw_bytes = await session_file.read()
+    try:
+        info = state.import_session_bytes(raw_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Errore importazione backup sessione: {exc}") from exc
+    return {
+        "ok": True,
+        "persistence": info,
+        "overview": await get_overview(),
+    }
+
+
+@app.post("/api/session/open-folder")
+async def open_session_folder() -> dict[str, Any]:
+    target = state.store.data_dir
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        sys_name = platform.system()
+        if sys_name == "Windows":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        elif sys_name == "Darwin":
+            subprocess.Popen(["open", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        return {"ok": True, "path": str(target)}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Impossibile aprire la cartella dati: {exc}") from exc
+
 

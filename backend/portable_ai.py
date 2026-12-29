@@ -226,10 +226,16 @@ class PortableAIManager:
     e l'avvio/arresto automatico.
     """
 
-    def __init__(self, ai_root: Path | None = None, port: int = 1234) -> None:
+    def __init__(
+        self,
+        ai_root: Path | None = None,
+        port: int = 1234,
+        extra_models_dirs: Optional[list[Path]] = None,
+    ) -> None:
         self.ai_root = ai_root or AI_ROOT_DIR
         self.engine_dir = self.ai_root / "engine"
         self.models_dir = self.ai_root / "models"
+        self.extra_models_dirs: list[Path] = [Path(d) for d in (extra_models_dirs or [])]
         self.port = port
         self.host = "127.0.0.1"
         self.base_url = f"http://{self.host}:{self.port}/v1"
@@ -292,7 +298,8 @@ class PortableAIManager:
     def list_local_models(self) -> list[dict[str, Any]]:
         models: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for search_dir in (self.models_dir, self.ai_root):
+        search_dirs = [self.models_dir, self.ai_root, *self.extra_models_dirs]
+        for search_dir in search_dirs:
             if not search_dir.exists():
                 continue
             for p in sorted(search_dir.glob("*.gguf")):

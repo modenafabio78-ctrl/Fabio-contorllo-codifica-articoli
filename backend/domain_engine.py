@@ -66,8 +66,9 @@ STOPWORDS = {
 class DomainEngine:
     """Motore deterministico e tecnico per normalizzazione e confronto articoli industriali."""
 
-    def __init__(self, dictionary_path: Path | None = None) -> None:
+    def __init__(self, dictionary_path: Path | None = None, override_path: Path | None = None) -> None:
         self.dictionary_path = dictionary_path or DEFAULT_DICTIONARY_PATH
+        self.override_path = override_path
         self.dictionary: dict[str, Any] = {}
         self.abbreviations: dict[str, str] = {}
         self.inch_to_dn: dict[str, int] = {}
@@ -75,7 +76,12 @@ class DomainEngine:
         self.load_dictionary()
 
     def load_dictionary(self) -> dict[str, Any]:
-        with open(self.dictionary_path, "r", encoding="utf-8") as f:
+        source = (
+            self.override_path
+            if (self.override_path is not None and self.override_path.exists())
+            else self.dictionary_path
+        )
+        with open(source, "r", encoding="utf-8") as f:
             self.dictionary = json.load(f)
         self.abbreviations = {
             k.strip().lower(): v.strip().lower()
@@ -90,7 +96,9 @@ class DomainEngine:
         return self.dictionary
 
     def save_dictionary(self, new_dict: dict[str, Any]) -> dict[str, Any]:
-        with open(self.dictionary_path, "w", encoding="utf-8") as f:
+        target = self.override_path if self.override_path is not None else self.dictionary_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
             json.dump(new_dict, f, ensure_ascii=False, indent=2)
         return self.load_dictionary()
 

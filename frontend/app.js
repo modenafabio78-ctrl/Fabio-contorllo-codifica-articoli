@@ -71,13 +71,100 @@
   }
 
   // =========================================================================
-  // OVERVIEW & KPI RENDERING
+  // OVERVIEW, PERSISTENCE & KPI RENDERING
   // =========================================================================
-  async function loadOverview() {
+  function formatSavedTimestamp(isoStr) {
+    if (!isoStr) return "";
+    try {
+      const d = new Date(isoStr);
+      if (Number.isNaN(d.getTime())) return isoStr;
+      return d.toLocaleString("it-IT", {
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    } catch (_) {
+      return isoStr;
+    }
+  }
+
+  function renderPersistenceInfo(info) {
+    if (!info) return;
+    const badge = $("sessionSaveBadge");
+    const detail = $("sessionStatusDetail");
+    const hasSaved = !!info.has_saved_file && !!info.saved_at;
+    const fmtTime = formatSavedTimestamp(info.saved_at);
+
+    if (badge) {
+      if (hasSaved) {
+        badge.classList.add("saved");
+        badge.textContent = `💾 Salvato ${fmtTime}`;
+        badge.title = `Sessione salvata automaticamente in: ${info.session_file} (${info.file_size_kb} KB)`;
+      } else {
+        badge.classList.remove("saved");
+        badge.textContent = "💾 Auto-salvataggio attivo";
+        badge.title = `Cartella dati persistente: ${info.data_dir}`;
+      }
+    }
+
+    if (detail) {
+      if (info.last_error) {
+        detail.innerHTML = `<span style="color:var(--crimson);">${esc(info.last_error)}</span>`;
+      } else if (hasSaved) {
+        detail.innerHTML = `Ultimo salvataggio automatico: <strong>${esc(fmtTime)}</strong> (${info.file_size_kb} KB) • Cartella: <code>${esc(info.data_dir)}</code> — sopravvive a riavvii e nuovi aggiornamenti ZIP.`;
+      } else {
+        detail.innerHTML = `Nessuna sessione salvata al momento. Appena carichi un file o avvii un'analisi verrà salvata automaticamente in <code>${esc(info.data_dir)}</code>.`;
+      }
+    }
+  }
+
+  function applyLastConfigToForm(cfg) {
+    if (!cfg) return;
+    if (typeof cfg.enable_math_supplier === "boolean") $("cfgMathSupplier").checked = cfg.enable_math_supplier;
+    if (typeof cfg.auto_approve_math === "boolean") $("cfgAutoApproveMath").checked = cfg.auto_approve_math;
+    if (typeof cfg.enable_same_code_no_prefix === "boolean") $("cfgSameCodeNoPrefix").checked = cfg.enable_same_code_no_prefix;
+    if (typeof cfg.enable_technical_matching === "boolean") $("cfgTechnicalMatch").checked = cfg.enable_technical_matching;
+    if (typeof cfg.technical_threshold === "number") {
+      $("cfgThreshold").value = String(Math.round(cfg.technical_threshold));
+      $("lblThreshold").textContent = `${Math.round(cfg.technical_threshold)}%`;
+    }
+    if (cfg.supplier_code_mismatch_mode) {
+      $("cfgSupplierMismatch").value = cfg.supplier_code_mismatch_mode;
+    }
+    if (typeof cfg.include_within_same_company === "boolean") {
+      $("cfgWithinSameCompany").checked = cfg.include_within_same_company;
+    }
+    if (typeof cfg.run_local_ai === "boolean") {
+      $("cfgRunAi").checked = cfg.run_local_ai;
+    }
+    const ai = cfg.local_ai || {};
+    if (ai.provider) $("aiProvider").value = ai.provider;
+    if (ai.base_url) $("aiBaseUrl").value = ai.base_url;
+    if (ai.model) $("aiModel").value = ai.model;
+    if (typeof ai.max_pairs === "number") $("aiMaxPairs").value = String(ai.max_pairs);
+    if (typeof ai.strict_local_only === "boolean") $("aiStrictLocal").checked = ai.strict_local_only;
+  }
+
+  async function loadOverview(isStartup = false) {
     const data = await apiFetch("/api/overview");
     applyOverview(data);
+    if (isStartup && data.last_config) {
+      applyLastConfigToForm(data.last_config);
+    }
+    if (data.summary && data.summary.last_stats) {
+      renderAiReportBanner(data.summary.last_stats);
+    }
     if (data.companies.length > 0) {
       await loadCatalogPreview();
+      if (isStartup && data.persistence && data.persistence.restored_on_startup) {
+        const sum = data.summary || {};
+        showToast(
+          `Sessione precedente ripristinata automaticamente (${sum.companies_count || 0} aziende, ${sum.total_materials || 0} articoli, ${sum.clusters_total || 0} cluster).`,
+          "success"
+        );
+      }
     }
   }
 
@@ -93,6 +180,7 @@
     const hasData = (sum.total_materials || 0) > 0;
     $("kpiStrip").classList.toggle("hidden", !hasData);
     $("btnExportHeader").disabled = !hasData;
+    $("btnExportSession").disabled = !hasData;
     $("btnGoToEngine").classList.toggle("hidden", !hasData);
     $("catalogPreviewCard").classList.toggle("hidden", !hasData);
 
@@ -102,6 +190,7 @@
     $("kpiElim").textContent = sum.approved_duplicates_to_remove || 0;
     $("kpiPending").textContent = (sum.clusters_by_status && sum.clusters_by_status.pending_review) || 0;
 
+    renderPersistenceInfo(data.persistence);
     renderPriorityList(data.priority_order || []);
     renderCompanies(data.companies || []);
     renderFacets(data.facets || {});
@@ -671,11 +760,12 @@
         try {
           const aiCfg = collectLocalAiConfig();
           aiCfg.enabled = true;
-          await apiFetch(`/api/clusters/${cid}/verify-ai`, {
+          const res = await apiFetch(`/api/clusters/${cid}/verify-ai`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(aiCfg),
           });
+          if (res.persistence) renderPersistenceInfo(res.persistence);
           showToast(`Cluster ${cid} analizzato dall'IA Locale.`, "success");
           await loadClusters();
         } catch (err) {
@@ -690,11 +780,12 @@
 
   async function updateCluster(clusterId, body) {
     try {
-      await apiFetch(`/api/clusters/${clusterId}`, {
+      const res = await apiFetch(`/api/clusters/${clusterId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
+      if (res.persistence) renderPersistenceInfo(res.persistence);
       await loadClusters();
     } catch (err) {
       showToast(err.message, "error");
@@ -708,6 +799,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, min_confidence: minConf }),
       });
+      if (res.persistence) renderPersistenceInfo(res.persistence);
       showToast(`Aggiornati ${res.changed} cluster.`, "success");
       await loadClusters();
     } catch (err) {
@@ -1213,6 +1305,65 @@
     $("btnQuickStartPortable").addEventListener("click", () => startPortableServer(""));
     $("btnQuickStopPortable").addEventListener("click", stopPortableServer);
     $("btnWizSelfTest").addEventListener("click", runPortableSelfTest);
+
+    // Session Backup / Restore / Open Data Folder
+    $("btnExportSession").addEventListener("click", () => {
+      window.location.href = "/api/session/export";
+      showToast("Download backup sessione avviato...", "info");
+    });
+    $("btnImportSession").addEventListener("click", () => {
+      $("inpImportSession").value = "";
+      $("inpImportSession").click();
+    });
+    $("inpImportSession").addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      await importSessionBackup(file);
+    });
+    $("btnOpenDataFolder").addEventListener("click", openDataFolder);
+  }
+
+  async function importSessionBackup(file) {
+    const btn = $("btnImportSession");
+    btn.disabled = true;
+    btn.textContent = "Ripristino...";
+    try {
+      const fd = new FormData();
+      fd.append("session_file", file);
+      const res = await apiFetch("/api/session/import", {
+        method: "POST",
+        body: fd,
+      });
+      applyOverview(res.overview);
+      if (res.overview && res.overview.last_config) {
+        applyLastConfigToForm(res.overview.last_config);
+      }
+      if (res.overview && res.overview.summary && res.overview.summary.last_stats) {
+        renderAiReportBanner(res.overview.summary.last_stats);
+      }
+      if (res.overview && (res.overview.companies || []).length > 0) {
+        await loadCatalogPreview();
+      }
+      const sum = (res.overview && res.overview.summary) || {};
+      showToast(
+        `Backup ripristinato: ${sum.companies_count || 0} aziende, ${sum.total_materials || 0} articoli, ${sum.clusters_total || 0} cluster!`,
+        "success"
+      );
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "📂 Ripristina Backup";
+    }
+  }
+
+  async function openDataFolder() {
+    try {
+      const res = await apiFetch("/api/session/open-folder", { method: "POST" });
+      showToast(`Cartella dati aperta: ${res.path}`, "info");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
   }
 
   async function browsePortableFile() {
@@ -1585,5 +1736,5 @@
 
   // Init
   bindEvents();
-  loadOverview().catch((err) => showToast(err.message, "error"));
+  loadOverview(true).catch((err) => showToast(err.message, "error"));
 })();

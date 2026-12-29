@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Controllo Codifica Articoli SAP — Deduplicazione Locale</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%231d4ed8'><rect x='2' y='2' width='8' height='8' rx='2'/><rect x='14' y='2' width='8' height='8' rx='2'/><rect x='14' y='14' width='8' height='8' rx='2'/></svg>" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261229" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261229b" />
 </head>
 <body>
   <header class="topbar">
@@ -26,6 +26,9 @@
       </div>
 
       <div class="topbar-actions">
+        <span id="sessionSaveBadge" class="session-save-pill" title="Salvataggio automatico locale attivo">
+          💾 Auto-salvataggio attivo
+        </span>
         <span class="privacy-pill" title="Tutti i file Excel e l'IA girano solo sul tuo computer o LAN aziendale">
           <span class="dot-green"></span> 100% Locale &amp; Privato
         </span>
@@ -165,6 +168,28 @@
           <div id="categoryFacets" class="facets-wrap">
             <span class="muted">Carica almeno una coppia di file Excel per vedere la distribuzione per categoria.</span>
           </div>
+        </div>
+      </div>
+
+      <!-- Barra memoria locale & backup sessione -->
+      <div class="session-bar mt-16">
+        <div class="session-bar-info">
+          <strong>💾 Memoria Locale Automatica (Riavvii &amp; Aggiornamenti)</strong>
+          <div id="sessionStatusDetail" class="help">
+            I file caricati, l'analisi e le decisioni vengono salvati automaticamente in locale e restano disponibili anche dopo riavvii o nuovi ZIP aggiornati.
+          </div>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btnExportSession" class="btn btn-secondary btn-sm" disabled>
+            💾 Salva Backup Sessione
+          </button>
+          <button type="button" id="btnImportSession" class="btn btn-secondary btn-sm">
+            📂 Ripristina Backup
+          </button>
+          <input id="inpImportSession" type="file" accept=".gz,.json" class="hidden" />
+          <button type="button" id="btnOpenDataFolder" class="btn btn-secondary btn-sm" title="Apri la cartella locale in cui vengono salvati i dati">
+            📁 Cartella Dati
+          </button>
         </div>
       </div>
 
@@ -731,6 +756,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261229"></script>
+  <script src="/static/app.js?v=20261229b"></script>
 </body>
 </html>
