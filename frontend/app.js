@@ -1074,16 +1074,76 @@
   }
 
   // =========================================================================
-  // EXPORT EXCEL
+  // EXPORT EXCEL & FILE DOWNLOAD HELPER (FETCH + BLOB CON FEEDBACK & ERRORI)
   // =========================================================================
-  function triggerExportExcel() {
-    window.location.href = "/api/export/excel";
+  async function downloadBinaryFile(url, defaultFilename, btn, loadingLabel) {
+    const origText = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = loadingLabel || "Generazione file...";
+    }
+    showToast("Generazione file in corso, attendi qualche secondo...", "info");
+    try {
+      const resp = await fetch(url, { cache: "no-store" });
+      if (!resp.ok) {
+        let detail = `Errore HTTP ${resp.status}`;
+        try {
+          const err = await resp.json();
+          if (err.detail) detail = err.detail;
+        } catch (_) {}
+        throw new Error(detail);
+      }
+
+      const blob = await resp.blob();
+      if (!blob || blob.size === 0) {
+        throw new Error("Il server ha restituito un file vuoto.");
+      }
+
+      let filename = defaultFilename;
+      const cd = resp.headers.get("Content-Disposition") || "";
+      const match = cd.match(/filename="?([^";]+)"?/i);
+      if (match && match[1]) filename = match[1];
+
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 10000);
+
+      const sizeLabel = blob.size >= 1024 * 1024
+        ? `${(blob.size / (1024 * 1024)).toFixed(2)} MB`
+        : `${Math.max(1, Math.round(blob.size / 1024))} KB`;
+      showToast(`File scaricato: ${filename} (${sizeLabel})`, "success");
+    } catch (err) {
+      showToast(`Esportazione fallita: ${err.message}`, "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    }
   }
 
-  function triggerExportExcelFiltered() {
+  function triggerExportExcel(btn) {
+    return downloadBinaryFile(
+      "/api/export/excel",
+      "Bonifica_Codifica_Articoli_SAP.xlsx",
+      btn,
+      "Generazione Excel..."
+    );
+  }
+
+  function triggerExportExcelFiltered(btn) {
     const params = getUnifiedFilterParams(false);
     const qs = params.toString();
-    window.location.href = qs ? `/api/export/excel?${qs}` : "/api/export/excel";
+    const url = qs ? `/api/export/excel?${qs}` : "/api/export/excel";
+    const fname = qs
+      ? "Bonifica_Codifica_Articoli_SAP_Filtrata.xlsx"
+      : "Bonifica_Codifica_Articoli_SAP.xlsx";
+    return downloadBinaryFile(url, fname, btn, "Generazione Excel...");
   }
 
   // =========================================================================
@@ -1096,9 +1156,9 @@
 
     $("btnGoToEngine").addEventListener("click", () => switchTab("engine"));
     $("btnGoToUnified").addEventListener("click", () => switchTab("unified"));
-    $("btnExportHeader").addEventListener("click", triggerExportExcel);
-    $("btnExportUnified").addEventListener("click", triggerExportExcel);
-    $("btnExportUnifiedFiltered").addEventListener("click", triggerExportExcelFiltered);
+    $("btnExportHeader").addEventListener("click", (e) => triggerExportExcel(e.currentTarget));
+    $("btnExportUnified").addEventListener("click", (e) => triggerExportExcel(e.currentTarget));
+    $("btnExportUnifiedFiltered").addEventListener("click", (e) => triggerExportExcelFiltered(e.currentTarget));
 
     // Unified table traffic-light pills, multi-filters & pagination
     document.querySelectorAll(".traffic-pill").forEach((pill) => {
@@ -1307,9 +1367,13 @@
     $("btnWizSelfTest").addEventListener("click", runPortableSelfTest);
 
     // Session Backup / Restore / Open Data Folder
-    $("btnExportSession").addEventListener("click", () => {
-      window.location.href = "/api/session/export";
-      showToast("Download backup sessione avviato...", "info");
+    $("btnExportSession").addEventListener("click", (e) => {
+      downloadBinaryFile(
+        "/api/session/export",
+        "Sessione_Controllo_Codifica.codifica.json.gz",
+        e.currentTarget,
+        "Esportazione..."
+      );
     });
     $("btnImportSession").addEventListener("click", () => {
       $("inpImportSession").value = "";

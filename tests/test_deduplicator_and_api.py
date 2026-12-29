@@ -327,3 +327,51 @@ def test_level3_local_ai_preflight_and_stats_reporting(monkeypatch) -> None:
     state.clear_all()
 
 
+def test_excel_export_sanitizes_illegal_chars_and_handles_clone_overflow_and_empty_filter() -> None:
+    from backend.excel_exporter import MAX_HORIZONTAL_CLONE_SLOTS, build_export_workbook
+    from backend.models import CompanyDatasetSummary, DuplicateCluster, ExtractedAttributes, MaterialRecord
+
+    comp = CompanyDatasetSummary(id="c1", name="Az\x0bTest", prefix="A.", priority=1)
+    mats = [
+        MaterialRecord(
+            uid=f"c1::A.{i}",
+            company_id="c1",
+            company_name="Az\x0bTest",
+            company_prefix="A.",
+            materiale=f"A.{i:04d}",
+            descr_materiale=f"=RACCORDO\x0bCLAMP\x1fDN50\x00 N{i}",
+            attributes=ExtractedAttributes(category_id="clamp", category_label="Clamp", standards=["CLAMP"]),
+        )
+        for i in range(MAX_HORIZONTAL_CLONE_SLOTS + 5)
+    ]
+    big_cluster = DuplicateCluster(
+        cluster_id="CL-BIG",
+        status="pending_review",
+        match_level="technical_review",
+        confidence=84.0,
+        category_id="clamp",
+        category_label="Clamp",
+        master_uid="c1::A.0",
+        member_uids=[m.uid for m in mats],
+    )
+
+    xlsx_bytes = build_export_workbook([comp], mats, [big_cluster], ["A."])
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+    ws = wb["Tabella_Unificata"]
+    assert "TabellaUnificata" in ws.tables
+    assert ws.cell(1, ws.max_column).value == "Altri_Cloni_Extra"
+    assert str(ws["F2"].value).startswith("'=RACCORDOCLAMPDN50")
+    overflow_val = str(ws.cell(2, ws.max_column).value)
+    assert overflow_val.count("POSSIBILE CLONE") == 4
+    assert "\x0b" not in overflow_val
+
+    # Filtered export matching 0 rows must also succeed cleanly
+    client.post("/api/companies/load-demo")
+    r_zero = client.get("/api/export/excel?q=CODICE_INESISTENTE_XYZ_999")
+    assert r_zero.status_code == 200
+    wb_zero = openpyxl.load_workbook(io.BytesIO(r_zero.content))
+    assert wb_zero["Tabella_Unificata"].max_row == 1
+    state.clear_all()
+
+
+

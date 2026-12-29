@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import platform
 import subprocess
@@ -688,13 +689,21 @@ async def export_excel(
             q=q,
         )
 
-    xlsx_bytes = build_export_workbook(
-        companies=list(state.companies.values()),
-        materials=mats,
-        clusters=state.clusters,
-        priority_order=state.priority_order,
-        unified_rows_override=filtered_rows_override,
-    )
+    try:
+        xlsx_bytes = await asyncio.to_thread(
+            build_export_workbook,
+            companies=list(state.companies.values()),
+            materials=mats,
+            clusters=list(state.clusters),
+            priority_order=list(state.priority_order),
+            unified_rows_override=filtered_rows_override,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Errore durante la generazione del file Excel: {exc}",
+        ) from exc
+
     filename = (
         "Bonifica_Codifica_Articoli_SAP_Filtrata.xlsx"
         if has_filters
@@ -703,7 +712,10 @@ async def export_excel(
     return Response(
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
     )
 
 

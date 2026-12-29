@@ -52,6 +52,13 @@ Set-Content -Path $TempReqsPath -Value $RuntimeReqs -Encoding UTF8
 if ($LASTEXITCODE -ne 0) { throw "Installazione dipendenze fallita" }
 Remove-Item -Force $TempReqsPath
 
+# Rimuovi pip e Scripts (usati solo in build) per togliere ~800-1000 file inutili dallo ZIP
+Write-Host "[3b/6] Pulizia file di build inutili (pip, Scripts, __pycache__)..."
+$SitePackages = Join-Path $PyDir "Lib\site-packages"
+Remove-Item -Recurse -Force (Join-Path $SitePackages "pip") -ErrorAction SilentlyContinue
+Get-ChildItem -Path $SitePackages -Directory -Filter "pip-*.dist-info" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force (Join-Path $PyDir "Scripts") -ErrorAction SilentlyContinue
+
 # 4. Copia codice applicazione, frontend, dizionario e cartelle ai_locale
 Write-Host "[4/6] Copia applicazione e file di configurazione..."
 Copy-Item -Recurse -Force (Join-Path $RepoRoot "backend") (Join-Path $StageDir "backend")
@@ -59,9 +66,6 @@ Copy-Item -Recurse -Force (Join-Path $RepoRoot "frontend") (Join-Path $StageDir 
 Copy-Item -Recurse -Force (Join-Path $RepoRoot "config") (Join-Path $StageDir "config")
 Copy-Item -Force (Join-Path $RepoRoot "run.py") (Join-Path $StageDir "run.py")
 Copy-Item -Force (Join-Path $RepoRoot "README.md") (Join-Path $StageDir "README.md")
-
-# Rimuovi eventuali __pycache__ per uno ZIP pulito
-Get-ChildItem -Path $StageDir -Directory -Recurse -Filter "__pycache__" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
 # Cartelle portable per l'IA Locale (con motore llama-server.exe + DLL gia' pre-incluso!)
 $EngineDir = Join-Path $StageDir "ai_locale\engine"
@@ -148,15 +152,22 @@ PRIVACY:
 "@
 Set-Content -Path (Join-Path $StageDir "LEGGIMI_AVVIO.txt") -Value $ReadmeQuick -Encoding UTF8
 
-# 5. Smoke test reale dell'eseguibile portable su Windows!
+# 5. Smoke test reale dell'eseguibile portable su Windows (-B evita di generare .pyc)!
 Write-Host "[5/6] Smoke test import applicazione con python_portable..."
 Push-Location $StageDir
 try {
-    & $PyExe -c "import backend.app, openpyxl, rapidfuzz, httpx; print('PORTABLE_SMOKE_OK')"
+    & $PyExe -B -c "import backend.app, openpyxl, rapidfuzz, httpx; print('PORTABLE_SMOKE_OK')"
     if ($LASTEXITCODE -ne 0) { throw "Smoke test fallito!" }
 } finally {
     Pop-Location
 }
+
+# Rimuovi tutti i __pycache__ e file .pyc prima di creare lo ZIP finale
+Get-ChildItem -Path $StageDir -Directory -Recurse -Filter "__pycache__" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem -Path $StageDir -File -Recurse -Filter "*.pyc" | Remove-Item -Force -ErrorAction SilentlyContinue
+
+$TotalFiles = (Get-ChildItem -Path $StageDir -File -Recurse).Count
+Write-Host "  Totale file nel pacchetto pulito: $TotalFiles"
 
 # 6. Crea ZIP finale
 $FullZipPath = if ([System.IO.Path]::IsPathRooted($OutputZip)) { $OutputZip } else { Join-Path $RepoRoot $OutputZip }
@@ -165,4 +176,4 @@ Write-Host "[6/6] Creazione archivio ZIP: $FullZipPath"
 Compress-Archive -Path $StageDir -DestinationPath $FullZipPath -CompressionLevel Optimal
 
 $SizeMB = [Math]::Round((Get-Item $FullZipPath).Length / 1MB, 1)
-Write-Host "=== COMPLETATO: $FullZipPath ($SizeMB MB) ==="
+Write-Host "=== COMPLETATO: $FullZipPath ($SizeMB MB, $TotalFiles file) ==="

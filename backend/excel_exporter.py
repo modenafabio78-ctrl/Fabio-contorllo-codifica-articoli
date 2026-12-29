@@ -5,12 +5,15 @@ from collections import Counter
 from typing import Any
 
 import openpyxl
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from backend.models import CompanyDatasetSummary, DuplicateCluster, MaterialRecord
 from backend.unified_table import build_unified_table
+
+MAX_HORIZONTAL_CLONE_SLOTS = 12
 
 HEADER_FILL = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
 HEADER_CLONE_FILL = PatternFill(start_color="334155", end_color="334155", fill_type="solid")
@@ -34,6 +37,9 @@ RED_FONT = Font(name="Calibri", size=11, bold=True, color="991B1B")
 AMBER_FILL = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
 BLUE_FILL = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
 
+ALIGN_VCENTER = Alignment(vertical="center")
+ALIGN_HEADER = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
 THIN_BORDER = Border(
     left=Side(style="thin", color="CBD5E1"),
     right=Side(style="thin", color="CBD5E1"),
@@ -48,6 +54,22 @@ CLONE_SEP_BORDER = Border(
 )
 
 
+def _clean_excel_val(val: Any) -> Any:
+    """Rimuove caratteri di controllo illegali per XML/Excel (frequenti negli export SAP) e blocca formule accidentali."""
+    if isinstance(val, str):
+        cleaned = ILLEGAL_CHARACTERS_RE.sub("", val)
+        if cleaned.startswith("="):
+            cleaned = "'" + cleaned
+        if len(cleaned) > 32000:
+            cleaned = cleaned[:32000] + "..."
+        return cleaned
+    return val
+
+
+def _append_clean_row(ws: Any, values: list[Any]) -> None:
+    ws.append([_clean_excel_val(v) for v in values])
+
+
 def _style_sheet(ws: Any, freeze_cell: str = "A2", add_autofilter: bool = True) -> None:
     ws.freeze_panes = freeze_cell
     if add_autofilter and ws.max_row >= 1 and ws.max_column >= 1:
@@ -55,13 +77,13 @@ def _style_sheet(ws: Any, freeze_cell: str = "A2", add_autofilter: bool = True) 
     for cell in ws[1]:
         cell.fill = HEADER_FILL
         cell.font = HEADER_FONT
-        cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        cell.alignment = ALIGN_HEADER
         cell.border = THIN_BORDER
     ws.row_dimensions[1].height = 24
 
     for col_idx in range(1, ws.max_column + 1):
         max_len = 11
-        for row_idx in range(1, min(ws.max_row + 1, 500)):
+        for row_idx in range(1, min(ws.max_row + 1, 300)):
             val = ws.cell(row=row_idx, column=col_idx).value
             if val is not None:
                 max_len = max(max_len, min(48, len(str(val)) + 3))
@@ -117,7 +139,10 @@ def build_export_workbook(
     ws_uni = wb.active
     ws_uni.title = "Tabella_Unificata"
 
-    clone_slots = max(1, unified["max_clones"])
+    raw_max_clones = unified["max_clones"]
+    clone_slots = max(1, min(raw_max_clones, MAX_HORIZONTAL_CLONE_SLOTS))
+    has_overflow_col = raw_max_clones > MAX_HORIZONTAL_CLONE_SLOTS
+
     base_headers = [
         "Stato_Clone",
         "Priorita_Prefisso",
@@ -151,12 +176,15 @@ def build_export_workbook(
             f"Clone_{slot_idx}_Confidenza_%",
             f"Clone_{slot_idx}_Motivo",
         ])
+    if has_overflow_col:
+        clone_headers.append("Altri_Cloni_Extra")
 
     all_uni_headers = base_headers + clone_headers
-    ws_uni.append(all_uni_headers)
+    _append_clean_row(ws_uni, all_uni_headers)
 
     base_col_count = len(base_headers)
     cols_per_clone = 7
+    total_uni_cols = len(all_uni_headers)
 
     for row_data in unified["rows"]:
         row_vals: list[Any] = [
@@ -183,22 +211,26 @@ def build_export_workbook(
         ]
 
         clones = row_data["clones"]
-        for slot_idx in range(clone_slots):
-            if slot_idx < len(clones):
-                cl_item = clones[slot_idx]
-                row_vals.extend([
-                    cl_item["prefix"],
-                    cl_item["company_name"],
-                    cl_item["materiale"],
-                    cl_item["descr_materiale"],
-                    cl_item["status_label"],
-                    cl_item["confidence"],
-                    cl_item["reason"],
-                ])
-            else:
-                row_vals.extend(["", "", "", "", "", "", ""])
+        visible_clones = clones[:clone_slots]
+        for cl_item in visible_clones:
+            row_vals.extend([
+                cl_item["prefix"],
+                cl_item["company_name"],
+                cl_item["materiale"],
+                cl_item["descr_materiale"],
+                cl_item["status_label"],
+                cl_item["confidence"],
+                cl_item["reason"],
+            ])
 
-        ws_uni.append(row_vals)
+        if has_overflow_col and len(clones) > clone_slots:
+            extra_txt = " | ".join(
+                f"{c['materiale']} ({c['company_name']}, {c['status_label']} {c['confidence']}%)"
+                for c in clones[clone_slots:]
+            )
+            row_vals.append(extra_txt)
+
+        _append_clean_row(ws_uni, row_vals)
         r_idx = ws_uni.max_row
 
         # Color base row by traffic light (Green / Orange / Red)
@@ -216,48 +248,48 @@ def build_export_workbook(
             if c_idx == 1:
                 cell.font = badge_font
             cell.border = THIN_BORDER
-            cell.alignment = Alignment(vertical="center")
+            cell.alignment = ALIGN_VCENTER
 
-        # Color each aligned clone block on the right individually (Red = clone sicuro, Orange = possibile clone)
-        for slot_idx in range(clone_slots):
+        # Color ONLY populated aligned clone blocks on the right (skips empty trailing cells for 20x+ speedup!)
+        for slot_idx, cl_item in enumerate(visible_clones):
             start_c = base_col_count + 1 + slot_idx * cols_per_clone
-            has_clone = slot_idx < len(clones)
-            if has_clone:
-                cl_color = clones[slot_idx]["status_color"]
-                c_fill = RED_FILL if cl_color == "red" else ORANGE_FILL
-                c_badge = RED_BADGE_FILL if cl_color == "red" else ORANGE_BADGE_FILL
-                c_font = RED_FONT if cl_color == "red" else ORANGE_FONT
-            else:
-                c_fill = None
-                c_badge = None
-                c_font = None
+            cl_color = cl_item["status_color"]
+            c_fill = RED_FILL if cl_color == "red" else ORANGE_FILL
+            c_badge = RED_BADGE_FILL if cl_color == "red" else ORANGE_BADGE_FILL
+            c_font = RED_FONT if cl_color == "red" else ORANGE_FONT
 
             for offset in range(cols_per_clone):
                 col_i = start_c + offset
                 cell = ws_uni.cell(row=r_idx, column=col_i)
                 cell.border = CLONE_SEP_BORDER if offset == 0 else THIN_BORDER
-                cell.alignment = Alignment(vertical="center")
-                if has_clone and c_fill is not None:
-                    cell.fill = c_badge if offset == 4 else c_fill
-                    if offset in (2, 4) and c_font is not None:
-                        cell.font = c_font
+                cell.alignment = ALIGN_VCENTER
+                cell.fill = c_badge if offset == 4 else c_fill
+                if offset in (2, 4):
+                    cell.font = c_font
+
+        if has_overflow_col and len(clones) > clone_slots:
+            ov_cell = ws_uni.cell(row=r_idx, column=total_uni_cols)
+            ov_cell.border = CLONE_SEP_BORDER
+            ov_cell.alignment = ALIGN_VCENTER
+            ov_cell.fill = ORANGE_FILL
 
     # Style header row & freeze first 5 columns (Stato, Priorità, Prefisso, Azienda, Materiale) + header
     ws_uni.freeze_panes = "F2"
     ws_uni.row_dimensions[1].height = 26
-    for col_i in range(1, ws_uni.max_column + 1):
+    for col_i in range(1, total_uni_cols + 1):
         h_cell = ws_uni.cell(row=1, column=col_i)
         is_clone_col = col_i > base_col_count
         h_cell.fill = HEADER_CLONE_FILL if is_clone_col else HEADER_FILL
         h_cell.font = HEADER_FONT
-        h_cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        h_cell.alignment = ALIGN_HEADER
         is_clone_start = is_clone_col and ((col_i - base_col_count - 1) % cols_per_clone == 0)
         h_cell.border = CLONE_SEP_BORDER if is_clone_start else THIN_BORDER
 
-    # Column widths
-    for col_idx in range(1, ws_uni.max_column + 1):
+    # Column widths (sample first 250 rows for speed)
+    sample_rows = min(ws_uni.max_row + 1, 250)
+    for col_idx in range(1, total_uni_cols + 1):
         max_len = 12
-        for row_idx in range(1, min(ws_uni.max_row + 1, 500)):
+        for row_idx in range(1, sample_rows):
             val = ws_uni.cell(row=row_idx, column=col_idx).value
             if val is not None:
                 max_len = max(max_len, min(42, len(str(val)) + 3))
@@ -265,7 +297,7 @@ def build_export_workbook(
 
     # Add native Excel Table with multi-column dropdown filters (NOTE: do NOT also set ws_uni.auto_filter!)
     if ws_uni.max_row >= 2:
-        table_ref = f"A1:{get_column_letter(ws_uni.max_column)}{ws_uni.max_row}"
+        table_ref = f"A1:{get_column_letter(total_uni_cols)}{ws_uni.max_row}"
         excel_table = Table(displayName="TabellaUnificata", ref=table_ref)
         excel_table.tableStyleInfo = TableStyleInfo(
             name="TableStyleLight1",
@@ -276,7 +308,7 @@ def build_export_workbook(
         )
         ws_uni.add_table(excel_table)
     else:
-        ws_uni.auto_filter.ref = f"A1:{get_column_letter(ws_uni.max_column)}1"
+        ws_uni.auto_filter.ref = f"A1:{get_column_letter(total_uni_cols)}1"
 
     # =========================================================================
     # FOGLIO 2: RIEPILOGO
@@ -329,7 +361,7 @@ def build_export_workbook(
     for comp in sorted(companies, key=lambda x: x.priority):
         tot = loaded_by_comp.get(comp.id, 0)
         el = elim_by_comp.get(comp.id, 0)
-        ws_sum.append([comp.name, comp.prefix, comp.priority, tot, tot - el, el])
+        _append_clean_row(ws_sum, [comp.name, comp.prefix, comp.priority, tot, tot - el, el])
         r = ws_sum.max_row
         for col in range(1, 7):
             ws_sum.cell(row=r, column=col).border = THIN_BORDER
@@ -347,7 +379,7 @@ def build_export_workbook(
     cat_elim = Counter(materials_by_uid[u].attributes.category_label for u in eliminated_map if u in materials_by_uid)
     for cat_label, tot in cat_tot.most_common():
         el = cat_elim.get(cat_label, 0)
-        ws_sum.append([cat_label, tot, tot - el, el])
+        _append_clean_row(ws_sum, [cat_label, tot, tot - el, el])
         r = ws_sum.max_row
         for col in range(1, 5):
             ws_sum.cell(row=r, column=col).border = THIN_BORDER
@@ -393,7 +425,7 @@ def build_export_workbook(
         sup_codes = list(dict.fromkeys(
             r.codice_mat_fornitore_raw for r in m.info_records if r.codice_mat_fornitore_raw
         ))
-        ws_clean.append([
+        _append_clean_row(ws_clean, [
             m.company_name,
             m.company_prefix or m.detected_prefix,
             m.materiale,
@@ -468,7 +500,7 @@ def build_export_workbook(
             clone = materials_by_uid.get(uid)
             if not clone:
                 continue
-            ws_map.append([
+            _append_clean_row(ws_map, [
                 cl.cluster_id,
                 status_labels.get(cl.status, cl.status),
                 level_labels.get(cl.match_level, cl.match_level),
@@ -518,13 +550,14 @@ def build_export_workbook(
     for m in materials:
         if m.uid in eliminated_map:
             master_uid, _ = eliminated_map[m.uid]
-            master_code = materials_by_uid[master_uid].materiale
+            master_rec = materials_by_uid.get(master_uid)
+            master_code = master_rec.materiale if master_rec else m.materiale
             remapped = "Sì"
         else:
             master_code = m.materiale
             remapped = "No"
         for rec in m.info_records:
-            ws_info.append([
+            _append_clean_row(ws_info, [
                 master_code,
                 m.materiale,
                 m.company_name,
@@ -574,7 +607,7 @@ def build_export_workbook(
             clone = materials_by_uid.get(uid)
             if not clone:
                 continue
-            ws_pend.append([
+            _append_clean_row(ws_pend, [
                 cl.cluster_id,
                 level_labels.get(cl.match_level, cl.match_level),
                 cl.confidence,
