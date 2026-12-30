@@ -15,7 +15,11 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from backend.demo_data import generate_demo_company_pairs
-from backend.excel_exporter import build_export_workbook
+from backend.excel_exporter import (
+    build_export_workbook,
+    build_supplier_catalog_rows,
+    build_supplier_catalog_workbook,
+)
 from backend.excel_parser import parse_company_pair
 from backend.unified_table import build_unified_table
 from backend.models import (
@@ -722,6 +726,124 @@ async def export_excel(
         "Bonifica_Codifica_Articoli_SAP_Filtrata.xlsx"
         if has_filters
         else "Bonifica_Codifica_Articoli_SAP.xlsx"
+    )
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.get("/api/supplier-catalog")
+async def get_supplier_catalog(
+    scope: str = "all",
+    only_with_supplier_code: bool = False,
+    deduplicate: bool = True,
+    company_id: Optional[str] = None,
+    supplier: Optional[str] = None,
+    q: Optional[str] = None,
+    sort_by: str = "supplier",
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    mats = state.all_materials()
+    prepared = build_supplier_catalog_rows(
+        materials=mats,
+        clusters=list(state.clusters),
+        scope=scope,
+        only_with_supplier_code=only_with_supplier_code,
+        deduplicate=deduplicate,
+        company_id=company_id,
+        supplier=supplier,
+        q=q,
+        sort_by=sort_by,
+    )
+    all_rows = prepared["rows"]
+    safe_offset = max(0, offset)
+    if limit and limit > 0:
+        safe_limit = min(limit, 1000)
+        page_rows = all_rows[safe_offset : safe_offset + safe_limit]
+    else:
+        safe_limit = len(all_rows)
+        page_rows = all_rows[safe_offset:]
+
+    approved_clusters_count = sum(
+        1 for c in state.clusters if c.status in ("auto_approved", "approved")
+    )
+
+    return {
+        "total_rows": prepared["total_rows"],
+        "unique_suppliers": prepared["unique_suppliers"],
+        "with_supplier_code": prepared["with_supplier_code"],
+        "without_supplier_code": prepared["without_supplier_code"],
+        "duplicates_removed": prepared["duplicates_removed"],
+        "approved_clusters_count": approved_clusters_count,
+        "limit": safe_limit,
+        "offset": safe_offset,
+        "has_more": (safe_offset + len(page_rows)) < len(all_rows),
+        "rows": page_rows,
+        "suppliers": prepared["suppliers"],
+        "companies": [
+            {"id": c.id, "name": c.name, "prefix": c.prefix}
+            for c in sorted(state.companies.values(), key=lambda x: x.priority)
+        ],
+    }
+
+
+@app.get("/api/export/supplier-catalog")
+async def export_supplier_catalog_excel(
+    scope: str = "all",
+    only_with_supplier_code: bool = False,
+    deduplicate: bool = True,
+    company_id: Optional[str] = None,
+    supplier: Optional[str] = None,
+    q: Optional[str] = None,
+    sort_by: str = "supplier",
+) -> Response:
+    mats = state.all_materials()
+    if not mats:
+        raise HTTPException(status_code=400, detail="Nessun dato da esportare.")
+
+    prepared = build_supplier_catalog_rows(
+        materials=mats,
+        clusters=list(state.clusters),
+        scope=scope,
+        only_with_supplier_code=only_with_supplier_code,
+        deduplicate=deduplicate,
+        company_id=company_id,
+        supplier=supplier,
+        q=q,
+        sort_by=sort_by,
+    )
+    rows = prepared["rows"]
+
+    t0 = time.monotonic()
+    print(f"[EXPORT FORNITORI] Avvio generazione ({len(rows)} righe)...", flush=True)
+    try:
+        xlsx_bytes = await asyncio.to_thread(build_supplier_catalog_workbook, rows)
+    except Exception as exc:
+        print(f"[EXPORT FORNITORI] ERRORE: {exc}", flush=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Errore durante la generazione dell'elenco fornitori Excel: {exc}",
+        ) from exc
+
+    elapsed = time.monotonic() - t0
+    print(
+        f"[EXPORT FORNITORI] Completato ({len(rows)} righe) in {elapsed:.2f}s ({len(xlsx_bytes) // 1024} KB)",
+        flush=True,
+    )
+
+    is_filtered = any(
+        v and v != "all" for v in (company_id, supplier, q)
+    ) or only_with_supplier_code
+    filename = (
+        "Elenco_Fornitori_Codici_Descrizioni_Filtrato.xlsx"
+        if is_filtered
+        else "Elenco_Fornitori_Codici_Descrizioni.xlsx"
     )
     return Response(
         content=xlsx_bytes,

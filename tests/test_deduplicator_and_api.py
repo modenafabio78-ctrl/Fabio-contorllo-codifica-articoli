@@ -374,4 +374,90 @@ def test_excel_export_sanitizes_illegal_chars_and_handles_clone_overflow_and_emp
     state.clear_all()
 
 
+def test_supplier_catalog_preview_and_excel_export() -> None:
+    client.post("/api/companies/load-demo")
+    client.post("/api/analyze", json={
+        "priority_order": ["A.", "11", "I", "W"],
+        "enable_math_supplier": True,
+        "enable_technical_matching": True,
+        "auto_approve_math": True,
+    })
+
+    # 1. Preview all supplier rows (deduplicated by default)
+    r_prev = client.get("/api/supplier-catalog")
+    assert r_prev.status_code == 200
+    prev = r_prev.json()
+    assert prev["total_rows"] >= 10
+    assert prev["unique_suppliers"] >= 5
+    assert prev["with_supplier_code"] >= 8
+    assert prev["without_supplier_code"] >= 2
+    assert prev["duplicates_removed"] >= 1  # e.g. VA.PO.RU.SA. 550000037 + 8 LT appears in A. and I
+    first_row = prev["rows"][0]
+    assert set(first_row.keys()) == {
+        "nome_fornitore",
+        "codice_materiale_fornitore",
+        "nostra_descrizione",
+    }
+
+    # 2. Only rows with supplier material code
+    r_only = client.get("/api/supplier-catalog?only_with_supplier_code=true")
+    assert r_only.status_code == 200
+    only_data = r_only.json()
+    assert only_data["without_supplier_code"] == 0
+    assert all(r["codice_materiale_fornitore"] for r in only_data["rows"])
+
+    # 3. Scope master_remapped uses Master description for approved clones
+    # In demo data, 11100055000099 ('NIPPLO ESAGONALE 1/2" GAS M/M AISI 316') and
+    # W1000550000903 ('NIP. ESAG. G1/2 BSPP M/M 316') form an auto_approved math cluster (IPF-NIP-G12-316).
+    r_all_nip = client.get("/api/supplier-catalog?scope=all&q=IPF-NIP-G12-316")
+    assert r_all_nip.status_code == 200
+    assert len(r_all_nip.json()["rows"]) == 2
+
+    r_master = client.get("/api/supplier-catalog?scope=master_remapped&q=IPF-NIP-G12-316")
+    assert r_master.status_code == 200
+    m_rows = r_master.json()["rows"]
+    assert len(m_rows) == 1
+    assert m_rows[0]["nome_fornitore"] == "INTERPUMP FITTINGS S.R.L."
+    assert m_rows[0]["codice_materiale_fornitore"] == "IPF-NIP-G12-316"
+    assert m_rows[0]["nostra_descrizione"] == 'NIPPLO ESAGONALE 1/2" GAS M/M AISI 316'
+
+    # 4. Export full supplier catalog Excel
+    r_xlsx = client.get("/api/export/supplier-catalog")
+    assert r_xlsx.status_code == 200
+    assert "Elenco_Fornitori_Codici_Descrizioni.xlsx" in r_xlsx.headers.get("content-disposition", "")
+    wb = openpyxl.load_workbook(io.BytesIO(r_xlsx.content))
+    assert wb.sheetnames == ["Elenco_Fornitori_Materiali"]
+    ws = wb["Elenco_Fornitori_Materiali"]
+    assert "ElencoFornitoriMateriali" in ws.tables
+    headers = [ws.cell(1, c).value for c in range(1, ws.max_column + 1)]
+    assert headers == [
+        "Nome Fornitore",
+        "Codice Materiale Fornitore",
+        "Nostra Descrizione",
+    ]
+    assert ws.max_row == prev["total_rows"] + 1
+
+    # 5. Export filtered supplier catalog Excel (only with code + single supplier)
+    r_xlsx_f = client.get(
+        "/api/export/supplier-catalog?only_with_supplier_code=true&supplier=VA.PO.RU.SA.+Spa"
+    )
+    assert r_xlsx_f.status_code == 200
+    assert "Filtrato" in r_xlsx_f.headers.get("content-disposition", "")
+    wb_f = openpyxl.load_workbook(io.BytesIO(r_xlsx_f.content))
+    ws_f = wb_f["Elenco_Fornitori_Materiali"]
+    assert ws_f.max_row == 2  # Header + 1 deduplicated row (550000037)
+    assert ws_f["A2"].value == "VA.PO.RU.SA. Spa"
+    assert ws_f["B2"].value == "550000037"
+    assert ws_f["C2"].value == "SERBATOIO VASO ESPANSIONE 8 LT"
+
+    # 6. Export with 0 matching rows succeeds cleanly with header only
+    r_xlsx_zero = client.get("/api/export/supplier-catalog?q=FORNITORE_INESISTENTE_XYZ")
+    assert r_xlsx_zero.status_code == 200
+    wb_zero = openpyxl.load_workbook(io.BytesIO(r_xlsx_zero.content))
+    assert wb_zero["Elenco_Fornitori_Materiali"].max_row == 1
+
+    state.clear_all()
+
+
+
 

@@ -13,6 +13,11 @@
     uniTotalFiltered: 0,
     uniAbortController: null,
     uniSearchTimer: null,
+    supOffset: 0,
+    supTotalRows: 0,
+    supPageSize: 100,
+    supAbortController: null,
+    supSearchTimer: null,
     exportInFlight: false,
     activeTab: "companies",
   };
@@ -181,6 +186,8 @@
     const hasData = (sum.total_materials || 0) > 0;
     $("kpiStrip").classList.toggle("hidden", !hasData);
     $("btnExportHeader").disabled = !hasData;
+    $("btnSupplierListHeader").disabled = !hasData;
+    if ($("btnSupplierListUnified")) $("btnSupplierListUnified").disabled = !hasData;
     $("btnExportSession").disabled = !hasData;
     $("btnGoToEngine").classList.toggle("hidden", !hasData);
     $("catalogPreviewCard").classList.toggle("hidden", !hasData);
@@ -1089,6 +1096,7 @@
       $("btnExportUnified"),
       $("btnExportUnifiedFiltered"),
       $("btnExportSession"),
+      $("btnExportSupplierCatalog"),
     ].filter(Boolean);
     const savedStates = allExportBtns.map((b) => ({
       el: b,
@@ -1159,6 +1167,8 @@
         el.textContent = text;
         if (el.id === "btnExportHeader" || el.id === "btnExportSession") {
           el.disabled = !hasData;
+        } else if (el.id === "btnExportSupplierCatalog") {
+          el.disabled = !hasData || appState.supTotalRows === 0;
         } else {
           el.disabled = false;
         }
@@ -1186,6 +1196,150 @@
   }
 
   // =========================================================================
+  // PREPARAZIONE & EXPORT ELENCO FORNITORI (FORNITORE / COD. MAT. FORN. / DESCR.)
+  // =========================================================================
+  function getSupplierCatalogParams(includePagination = true) {
+    const params = new URLSearchParams();
+    const scope = $("supScope").value || "all";
+    const comp = $("supFilterCompany").value || "all";
+    const sup = $("supFilterSupplier").value || "all";
+    const sortBy = $("supSortBy").value || "supplier";
+    const q = $("supSearch").value.trim();
+    const onlyCode = $("supOnlyWithCode").checked;
+    const dedup = $("supDeduplicate").checked;
+
+    params.set("scope", scope);
+    params.set("only_with_supplier_code", onlyCode ? "true" : "false");
+    params.set("deduplicate", dedup ? "true" : "false");
+    params.set("sort_by", sortBy);
+    if (comp && comp !== "all") params.set("company_id", comp);
+    if (sup && sup !== "all") params.set("supplier", sup);
+    if (q) params.set("q", q);
+    if (includePagination) {
+      params.set("limit", String(appState.supPageSize));
+      params.set("offset", String(appState.supOffset || 0));
+    }
+    return params;
+  }
+
+  function openSupplierCatalogModal() {
+    $("supplierCatalogModal").classList.remove("hidden");
+    loadSupplierCatalog(true);
+  }
+
+  function closeSupplierCatalogModal() {
+    $("supplierCatalogModal").classList.add("hidden");
+  }
+
+  async function loadSupplierCatalog(resetPage = false) {
+    if (resetPage) appState.supOffset = 0;
+
+    if (appState.supAbortController) {
+      try {
+        appState.supAbortController.abort();
+      } catch (_) {}
+    }
+    const ctrl = new AbortController();
+    appState.supAbortController = ctrl;
+
+    const params = getSupplierCatalogParams(true);
+    try {
+      const data = await apiFetch(`/api/supplier-catalog?${params.toString()}`, { signal: ctrl.signal });
+      if (appState.supAbortController !== ctrl) return;
+
+      appState.supTotalRows = data.total_rows || 0;
+      $("supKpiTotal").textContent = data.total_rows || 0;
+      $("supKpiSuppliers").textContent = data.unique_suppliers || 0;
+      $("supKpiWithCode").textContent = data.with_supplier_code || 0;
+      $("supKpiWithoutCode").textContent = data.without_supplier_code || 0;
+
+      const dedupRem = data.duplicates_removed || 0;
+      $("supDedupNote").textContent = dedupRem > 0
+        ? `(${dedupRem} righe duplicate identiche rimosse)`
+        : "";
+
+      _syncSelectOptions(
+        $("supFilterCompany"),
+        "Azienda: Tutte",
+        (data.companies || []).map((c) => ({
+          value: c.id,
+          label: `${c.prefix ? `[${c.prefix}] ` : ""}${c.name}`,
+        }))
+      );
+      _syncSelectOptions(
+        $("supFilterSupplier"),
+        "Fornitore: Tutti",
+        (data.suppliers || []).map((s) => ({
+          value: s.name,
+          label: `${s.name} (${s.count})`,
+        }))
+      );
+
+      const total = data.total_rows || 0;
+      const shown = (data.rows || []).length;
+      const off = data.offset || 0;
+      const lim = data.limit || appState.supPageSize;
+      const startIdx = total > 0 ? off + 1 : 0;
+      const endIdx = off + shown;
+      $("supPreviewInfo").textContent = total > 0
+        ? `Anteprima pronta: righe ${startIdx}–${endIdx} di ${total} (tutte le ${total} righe verranno esportate in Excel)`
+        : "Nessuna riga trovata con i filtri selezionati.";
+
+      const curPage = Math.floor(off / Math.max(1, lim)) + 1;
+      const totalPages = Math.max(1, Math.ceil(total / Math.max(1, lim)));
+      $("supPageIndicator").textContent = `Pag. ${curPage} / ${totalPages}`;
+      $("btnSupPrev").disabled = off <= 0;
+      $("btnSupNext").disabled = !data.has_more;
+
+      const exportBtn = $("btnExportSupplierCatalog");
+      if (exportBtn && !appState.exportInFlight) {
+        exportBtn.disabled = total === 0;
+      }
+
+      renderSupplierCatalogRows(data.rows || []);
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      showToast(`Errore preparazione elenco fornitori: ${err.message}`, "error");
+    }
+  }
+
+  function renderSupplierCatalogRows(rows) {
+    const tbody = $("supPreviewBody");
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="3" class="empty-state">Nessun record fornitore disponibile con i filtri selezionati. Verifica di aver caricato i file Record Info Acquisti (ME1M).</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows
+      .map((r) => {
+        const codeHtml = r.codice_materiale_fornitore
+          ? `<code>${esc(r.codice_materiale_fornitore)}</code>`
+          : `<span class="muted">—</span>`;
+        return `
+          <tr>
+            <td><strong>${esc(r.nome_fornitore || "—")}</strong></td>
+            <td>${codeHtml}</td>
+            <td><div class="mat-desc">${esc(r.nostra_descrizione || "—")}</div></td>
+          </tr>`;
+      })
+      .join("");
+  }
+
+  function triggerExportSupplierCatalog(btn) {
+    const params = getSupplierCatalogParams(false);
+    const qs = params.toString();
+    const url = qs ? `/api/export/supplier-catalog?${qs}` : "/api/export/supplier-catalog";
+    const isFiltered =
+      ($("supFilterCompany").value && $("supFilterCompany").value !== "all") ||
+      ($("supFilterSupplier").value && $("supFilterSupplier").value !== "all") ||
+      !!$("supSearch").value.trim() ||
+      $("supOnlyWithCode").checked;
+    const fname = isFiltered
+      ? "Elenco_Fornitori_Codici_Descrizioni_Filtrato.xlsx"
+      : "Elenco_Fornitori_Codici_Descrizioni.xlsx";
+    return downloadBinaryFile(url, fname, btn, "Esportazione Excel...");
+  }
+
+  // =========================================================================
   // EVENT BINDINGS
   // =========================================================================
   function bindEvents() {
@@ -1198,6 +1352,53 @@
     $("btnExportHeader").addEventListener("click", (e) => triggerExportExcel(e.currentTarget));
     $("btnExportUnified").addEventListener("click", (e) => triggerExportExcel(e.currentTarget));
     $("btnExportUnifiedFiltered").addEventListener("click", (e) => triggerExportExcelFiltered(e.currentTarget));
+
+    // Supplier catalog preparation & export modal
+    $("btnSupplierListHeader").addEventListener("click", openSupplierCatalogModal);
+    if ($("btnSupplierListUnified")) {
+      $("btnSupplierListUnified").addEventListener("click", openSupplierCatalogModal);
+    }
+    $("btnCloseSupplierModal").addEventListener("click", closeSupplierCatalogModal);
+    $("btnCloseSupplierModal2").addEventListener("click", closeSupplierCatalogModal);
+    $("supplierCatalogModal").addEventListener("click", (e) => {
+      if (e.target === $("supplierCatalogModal")) closeSupplierCatalogModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !$("supplierCatalogModal").classList.contains("hidden")) {
+        closeSupplierCatalogModal();
+      }
+    });
+    $("supScope").addEventListener("change", () => loadSupplierCatalog(true));
+    $("supFilterCompany").addEventListener("change", () => loadSupplierCatalog(true));
+    $("supFilterSupplier").addEventListener("change", () => loadSupplierCatalog(true));
+    $("supSortBy").addEventListener("change", () => loadSupplierCatalog(true));
+    $("supOnlyWithCode").addEventListener("change", () => loadSupplierCatalog(true));
+    $("supDeduplicate").addEventListener("change", () => loadSupplierCatalog(true));
+    $("supSearch").addEventListener("input", () => {
+      clearTimeout(appState.supSearchTimer);
+      appState.supSearchTimer = setTimeout(() => loadSupplierCatalog(true), 220);
+    });
+    $("btnResetSupFilters").addEventListener("click", () => {
+      $("supScope").value = "all";
+      $("supFilterCompany").value = "all";
+      $("supFilterSupplier").value = "all";
+      $("supSortBy").value = "supplier";
+      $("supSearch").value = "";
+      $("supOnlyWithCode").checked = false;
+      $("supDeduplicate").checked = true;
+      loadSupplierCatalog(true);
+    });
+    $("btnSupPrev").addEventListener("click", () => {
+      appState.supOffset = Math.max(0, appState.supOffset - appState.supPageSize);
+      loadSupplierCatalog(false);
+    });
+    $("btnSupNext").addEventListener("click", () => {
+      if (appState.supOffset + appState.supPageSize < appState.supTotalRows) {
+        appState.supOffset += appState.supPageSize;
+        loadSupplierCatalog(false);
+      }
+    });
+    $("btnExportSupplierCatalog").addEventListener("click", (e) => triggerExportSupplierCatalog(e.currentTarget));
 
     // Unified table traffic-light pills, multi-filters & pagination
     document.querySelectorAll(".traffic-pill").forEach((pill) => {

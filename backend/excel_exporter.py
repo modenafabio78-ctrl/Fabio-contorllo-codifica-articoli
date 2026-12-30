@@ -656,3 +656,216 @@ def build_export_workbook(
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+_EMPTY_SUPPLIER_CODE_TOKENS = {
+    "", "-", "--", "---", ".", "..", "n/a", "na", "nd", "n.d.", "null", "none",
+}
+
+
+def build_supplier_catalog_rows(
+    materials: list[MaterialRecord],
+    clusters: list[DuplicateCluster],
+    scope: str = "all",
+    only_with_supplier_code: bool = False,
+    deduplicate: bool = True,
+    company_id: str | None = None,
+    supplier: str | None = None,
+    q: str | None = None,
+    sort_by: str = "supplier",
+) -> dict[str, Any]:
+    """
+    Prepara l'elenco strutturato (Nome Fornitore, Codice Materiale Fornitore, Nostra Descrizione)
+    a partire dai Record Info Acquisti collegati agli articoli caricati.
+    """
+    materials_by_uid = {m.uid: m for m in materials}
+    eliminated_to_master: dict[str, str] = {}
+    if scope == "master_remapped":
+        for cl in clusters:
+            if cl.status in ("auto_approved", "approved"):
+                for uid in cl.member_uids:
+                    if uid != cl.master_uid:
+                        eliminated_to_master[uid] = cl.master_uid
+
+    supplier_counts: Counter[str] = Counter()
+    supplier_display: dict[str, str] = {}
+    seen_keys: set[tuple[str, str, str]] = set()
+    duplicates_removed = 0
+    prepared_rows: list[dict[str, Any]] = []
+
+    comp_filter = (company_id or "").strip()
+    sup_filter = (supplier or "").strip().casefold()
+    query_filter = (q or "").strip().casefold()
+
+    for m in materials:
+        if comp_filter and comp_filter != "all" and m.company_id != comp_filter:
+            continue
+
+        target_m = m
+        if scope == "master_remapped" and m.uid in eliminated_to_master:
+            target_m = materials_by_uid.get(eliminated_to_master[m.uid], m)
+        our_description = (target_m.descr_materiale or m.descr_materiale or "").strip()
+
+        for rec in m.info_records:
+            sup_name = (rec.fornitore_name or rec.fornitore_raw or rec.fornitore_code or "").strip()
+            sup_code = (rec.codice_mat_fornitore_raw or "").strip()
+            if not sup_name and not sup_code:
+                continue
+
+            has_code = bool(
+                rec.codice_mat_fornitore_norm
+                or (sup_code and sup_code.lower() not in _EMPTY_SUPPLIER_CODE_TOKENS)
+            )
+
+            if sup_name:
+                sk = sup_name.casefold()
+                supplier_counts[sk] += 1
+                supplier_display.setdefault(sk, sup_name)
+
+            if only_with_supplier_code and not has_code:
+                continue
+
+            if sup_filter and sup_filter != "all" and sup_name.casefold() != sup_filter:
+                continue
+
+            if query_filter:
+                haystack_match = (
+                    query_filter in sup_name.casefold()
+                    or query_filter in sup_code.casefold()
+                    or query_filter in our_description.casefold()
+                    or query_filter in (m.materiale or "").casefold()
+                )
+                if not haystack_match:
+                    continue
+
+            if deduplicate:
+                dedup_key = (
+                    sup_name.casefold(),
+                    sup_code.casefold(),
+                    our_description.casefold(),
+                )
+                if dedup_key in seen_keys:
+                    duplicates_removed += 1
+                    continue
+                seen_keys.add(dedup_key)
+
+            prepared_rows.append({
+                "nome_fornitore": sup_name,
+                "codice_materiale_fornitore": sup_code,
+                "nostra_descrizione": our_description,
+                "_has_code": has_code,
+            })
+
+    if sort_by == "supplier_code":
+        prepared_rows.sort(
+            key=lambda r: (
+                not r["_has_code"],
+                r["codice_materiale_fornitore"].casefold(),
+                r["nome_fornitore"].casefold(),
+                r["nostra_descrizione"].casefold(),
+            )
+        )
+    elif sort_by == "description":
+        prepared_rows.sort(
+            key=lambda r: (
+                r["nostra_descrizione"].casefold(),
+                r["nome_fornitore"].casefold(),
+                r["codice_materiale_fornitore"].casefold(),
+            )
+        )
+    else:
+        prepared_rows.sort(
+            key=lambda r: (
+                r["nome_fornitore"] == "",
+                r["nome_fornitore"].casefold(),
+                r["codice_materiale_fornitore"] == "",
+                r["codice_materiale_fornitore"].casefold(),
+                r["nostra_descrizione"].casefold(),
+            )
+        )
+
+    with_code = sum(1 for r in prepared_rows if r["_has_code"])
+    without_code = len(prepared_rows) - with_code
+    unique_suppliers = len({r["nome_fornitore"].casefold() for r in prepared_rows if r["nome_fornitore"]})
+
+    clean_rows = [
+        {
+            "nome_fornitore": r["nome_fornitore"],
+            "codice_materiale_fornitore": r["codice_materiale_fornitore"],
+            "nostra_descrizione": r["nostra_descrizione"],
+        }
+        for r in prepared_rows
+    ]
+
+    suppliers_list = [
+        {"name": supplier_display[sk], "count": cnt}
+        for sk, cnt in sorted(
+            supplier_counts.items(),
+            key=lambda item: (-item[1], supplier_display[item[0]].casefold()),
+        )
+    ]
+
+    return {
+        "rows": clean_rows,
+        "total_rows": len(clean_rows),
+        "unique_suppliers": unique_suppliers,
+        "with_supplier_code": with_code,
+        "without_supplier_code": without_code,
+        "duplicates_removed": duplicates_removed,
+        "suppliers": suppliers_list,
+    }
+
+
+def build_supplier_catalog_workbook(rows: list[dict[str, Any]]) -> bytes:
+    """
+    Genera un workbook Excel (.xlsx) pulito in modalità streaming (write_only=True)
+    con le 3 colonne richieste:
+      1. Nome Fornitore
+      2. Codice Materiale Fornitore
+      3. Nostra Descrizione
+    """
+    wb = openpyxl.Workbook(write_only=True)
+    _register_styles(wb)
+
+    ws = wb.create_sheet("Elenco_Fornitori_Materiali")
+    ws.freeze_panes = "A2"
+
+    headers = [
+        "Nome Fornitore",
+        "Codice Materiale Fornitore",
+        "Nostra Descrizione",
+    ]
+    _set_col_widths(ws, [38, 28, 56])
+    _append_header_row(ws, headers)
+
+    row_count = 1
+    for r in rows:
+        ws.append([
+            _cell(ws, r.get("nome_fornitore", ""), "s_border"),
+            _cell(ws, r.get("codice_materiale_fornitore", ""), "s_border"),
+            _cell(ws, r.get("nostra_descrizione", ""), "s_border"),
+        ])
+        row_count += 1
+
+    if row_count >= 2:
+        table_ref = f"A1:C{row_count}"
+        excel_table = Table(displayName="ElencoFornitoriMateriali", ref=table_ref)
+        excel_table.tableColumns = [
+            TableColumn(id=i, name=h) for i, h in enumerate(headers, 1)
+        ]
+        excel_table.autoFilter = AutoFilter(ref=table_ref)
+        excel_table.tableStyleInfo = TableStyleInfo(
+            name="TableStyleLight1",
+            showFirstColumn=False,
+            showLastColumn=False,
+            showRowStripes=True,
+            showColumnStripes=False,
+        )
+        ws.add_table(excel_table)
+    else:
+        ws.auto_filter.ref = "A1:C1"
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+

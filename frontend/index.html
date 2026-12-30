@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Controllo Codifica Articoli SAP — Deduplicazione Locale</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%231d4ed8'><rect x='2' y='2' width='8' height='8' rx='2'/><rect x='14' y='2' width='8' height='8' rx='2'/><rect x='14' y='14' width='8' height='8' rx='2'/></svg>" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261229b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261230a" />
 </head>
 <body>
   <header class="topbar">
@@ -32,6 +32,9 @@
         <span class="privacy-pill" title="Tutti i file Excel e l'IA girano solo sul tuo computer o LAN aziendale">
           <span class="dot-green"></span> 100% Locale &amp; Privato
         </span>
+        <button id="btnSupplierListHeader" class="btn btn-success" disabled title="Prepara ed esporta in Excel l'elenco con Nome Fornitore, Codice Materiale Fornitore e Nostra Descrizione">
+          Elenco Fornitori (.xlsx)
+        </button>
         <button id="btnExportHeader" class="btn btn-primary" disabled>
           Esporta Excel (.xlsx)
         </button>
@@ -489,6 +492,9 @@
             </p>
           </div>
           <div class="btn-row">
+            <button type="button" id="btnSupplierListUnified" class="btn btn-success" disabled title="Prepara ed esporta in Excel l'elenco con Nome Fornitore, Codice Materiale Fornitore e Nostra Descrizione">
+              Prepara Elenco Fornitori (.xlsx)
+            </button>
             <button type="button" id="btnExportUnifiedFiltered" class="btn btn-secondary">
               Esporta Solo Filtrati (.xlsx)
             </button>
@@ -756,6 +762,114 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261229d"></script>
+  <!-- =================================================================== -->
+  <!-- MODAL PREPARAZIONE & EXPORT ELENCO FORNITORI / CODICE / DESCRIZIONE -->
+  <!-- =================================================================== -->
+  <div id="supplierCatalogModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="supModalTitle">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <div>
+          <h2 id="supModalTitle">Prepara ed Esporta Elenco Fornitori &amp; Materiali</h2>
+          <p class="muted">
+            Prepara l'elenco pulito con <strong>Nome Fornitore</strong>, <strong>Codice Materiale Fornitore</strong> e <strong>Nostra Descrizione</strong> prima di esportarlo in Excel.
+          </p>
+        </div>
+        <button type="button" id="btnCloseSupplierModal" class="btn btn-secondary btn-sm">✕ Chiudi</button>
+      </div>
+
+      <!-- Mini KPI -->
+      <div class="sup-kpi-grid">
+        <div class="sup-kpi-card">
+          <span class="sup-kpi-label">Righe pronte</span>
+          <strong id="supKpiTotal" class="sup-kpi-val">0</strong>
+        </div>
+        <div class="sup-kpi-card">
+          <span class="sup-kpi-label">Fornitori distinti</span>
+          <strong id="supKpiSuppliers" class="sup-kpi-val">0</strong>
+        </div>
+        <div class="sup-kpi-card sup-kpi-ok">
+          <span class="sup-kpi-label">Con cod. fornitore</span>
+          <strong id="supKpiWithCode" class="sup-kpi-val">0</strong>
+        </div>
+        <div class="sup-kpi-card sup-kpi-warn">
+          <span class="sup-kpi-label">Senza cod. fornitore</span>
+          <strong id="supKpiWithoutCode" class="sup-kpi-val">0</strong>
+        </div>
+      </div>
+
+      <!-- Filtri e opzioni preparazione -->
+      <div class="sup-controls">
+        <div class="sup-filters-row">
+          <select id="supScope" title="Origine descrizioni">
+            <option value="all">Tutti gli articoli caricati</option>
+            <option value="master_remapped">Anagrafica bonificata (descrizione Master per cloni approvati)</option>
+          </select>
+          <select id="supFilterCompany" title="Filtra per azienda">
+            <option value="all">Azienda: Tutte</option>
+          </select>
+          <select id="supFilterSupplier" title="Filtra per fornitore">
+            <option value="all">Fornitore: Tutti</option>
+          </select>
+          <select id="supSortBy" title="Ordine righe Excel">
+            <option value="supplier">Ordina: Nome Fornitore (A→Z)</option>
+            <option value="supplier_code">Ordina: Cod. Mat. Fornitore (A→Z)</option>
+            <option value="description">Ordina: Nostra Descrizione (A→Z)</option>
+          </select>
+          <input id="supSearch" type="search" placeholder="Cerca fornitore, codice fornitore o descrizione..." />
+          <button type="button" id="btnResetSupFilters" class="btn btn-secondary btn-sm">Azzera</button>
+        </div>
+
+        <div class="sup-toggles-row">
+          <label class="checkbox-inline">
+            <input id="supOnlyWithCode" type="checkbox" />
+            Solo righe con <code>Codice Materiale Fornitore</code> valorizzato
+          </label>
+          <label class="checkbox-inline">
+            <input id="supDeduplicate" type="checkbox" checked />
+            Rimuovi righe duplicate identiche
+          </label>
+          <span id="supDedupNote" class="help"></span>
+        </div>
+      </div>
+
+      <!-- Paginazione anteprima -->
+      <div class="unified-pagination mt-12">
+        <div id="supPreviewInfo" class="help">Preparazione elenco in corso...</div>
+        <div class="btn-row">
+          <button type="button" id="btnSupPrev" class="btn btn-secondary btn-sm" disabled>◀ Precedente</button>
+          <span id="supPageIndicator" class="help">Pag. 1 / 1</span>
+          <button type="button" id="btnSupNext" class="btn btn-secondary btn-sm" disabled>Successiva ▶</button>
+        </div>
+      </div>
+
+      <!-- Anteprima tabellare delle 3 colonne -->
+      <div class="sup-preview-table-wrap mt-12">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th style="width:28%;">Nome Fornitore</th>
+              <th style="width:22%;">Codice Materiale Fornitore</th>
+              <th style="width:50%;">Nostra Descrizione</th>
+            </tr>
+          </thead>
+          <tbody id="supPreviewBody">
+            <tr><td colspan="3" class="empty-state">Preparazione elenco in corso...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="wiz-footer">
+        <span class="help">Il foglio Excel esportato conterrà esattamente le 3 colonne: <strong>Nome Fornitore</strong>, <strong>Codice Materiale Fornitore</strong> e <strong>Nostra Descrizione</strong>.</span>
+        <div class="btn-row">
+          <button type="button" id="btnCloseSupplierModal2" class="btn btn-secondary">Chiudi</button>
+          <button type="button" id="btnExportSupplierCatalog" class="btn btn-success">
+            ⬇ Esporta in Excel (.xlsx)
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=20261230a"></script>
 </body>
 </html>
