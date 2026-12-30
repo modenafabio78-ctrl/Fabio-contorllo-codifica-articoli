@@ -18,6 +18,13 @@
     supPageSize: 100,
     supAbortController: null,
     supSearchTimer: null,
+    reassocLoaded: false,
+    reassocFilename: "",
+    reassocOffset: 0,
+    reassocPageSize: 100,
+    reassocTotalFiltered: 0,
+    reassocTotalRows: 0,
+    reassocSearchTimer: null,
     exportInFlight: false,
     activeTab: "companies",
   };
@@ -187,7 +194,9 @@
     $("kpiStrip").classList.toggle("hidden", !hasData);
     $("btnExportHeader").disabled = !hasData;
     $("btnSupplierListHeader").disabled = !hasData;
+    if ($("btnReassociateSapHeader")) $("btnReassociateSapHeader").disabled = !hasData;
     if ($("btnSupplierListUnified")) $("btnSupplierListUnified").disabled = !hasData;
+    if ($("btnReassociateSapUnified")) $("btnReassociateSapUnified").disabled = !hasData;
     $("btnExportSession").disabled = !hasData;
     $("btnGoToEngine").classList.toggle("hidden", !hasData);
     $("catalogPreviewCard").classList.toggle("hidden", !hasData);
@@ -1097,6 +1106,7 @@
       $("btnExportUnifiedFiltered"),
       $("btnExportSession"),
       $("btnExportSupplierCatalog"),
+      $("btnExportReassociated"),
     ].filter(Boolean);
     const savedStates = allExportBtns.map((b) => ({
       el: b,
@@ -1169,6 +1179,8 @@
           el.disabled = !hasData;
         } else if (el.id === "btnExportSupplierCatalog") {
           el.disabled = !hasData || appState.supTotalRows === 0;
+        } else if (el.id === "btnExportReassociated") {
+          el.disabled = !hasData || !appState.reassocLoaded || appState.reassocTotalRows === 0;
         } else {
           el.disabled = false;
         }
@@ -1222,9 +1234,23 @@
     return params;
   }
 
-  function openSupplierCatalogModal() {
+  function switchSupplierModalMode(mode) {
+    const targetMode = mode === "reassociate" ? "reassociate" : "export";
+    document.querySelectorAll(".sup-mode-pill").forEach((pill) => {
+      pill.classList.toggle("active", pill.dataset.supMode === targetMode);
+    });
+    $("supPanelExport").classList.toggle("active", targetMode === "export");
+    $("supPanelReassociate").classList.toggle("active", targetMode === "reassociate");
+    if (targetMode === "export") {
+      loadSupplierCatalog(true);
+    } else if (appState.reassocLoaded) {
+      loadReassociatePreview(false);
+    }
+  }
+
+  function openSupplierCatalogModal(initialMode = "export") {
     $("supplierCatalogModal").classList.remove("hidden");
-    loadSupplierCatalog(true);
+    switchSupplierModalMode(initialMode);
   }
 
   function closeSupplierCatalogModal() {
@@ -1340,6 +1366,191 @@
   }
 
   // =========================================================================
+  // RIASSOCIAZIONE CODICE MATERIALE SAP DA EXCEL ARRICCHITO (DAVANTI A COL. C)
+  // =========================================================================
+  function excelColLetter(colNum1Based) {
+    let n = colNum1Based;
+    let s = "";
+    while (n > 0) {
+      const rem = (n - 1) % 26;
+      s = String.fromCharCode(65 + rem) + s;
+      n = Math.floor((n - 1) / 26);
+    }
+    return s || "A";
+  }
+
+  function syncReassocDescColOptions(origHeaders, selectedCol) {
+    const sel = $("reassocDescCol");
+    if (!origHeaders || !origHeaders.length) return;
+    sel.innerHTML = origHeaders
+      .map((h, idx) => {
+        const colNum = idx + 1;
+        const letter = excelColLetter(colNum);
+        const lbl = h ? `Colonna ${letter} — ${h}` : `Colonna ${letter}`;
+        return `<option value="${colNum}">${esc(lbl)}</option>`;
+      })
+      .join("");
+    const safeVal = Math.min(Math.max(1, Number(selectedCol) || 3), origHeaders.length);
+    sel.value = String(safeVal);
+  }
+
+  async function uploadReassociateFile(file) {
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("excel_file", file);
+    fd.append("desc_col", String(Number($("reassocDescCol").value) || 3));
+    fd.append("multi_mode", $("reassocMultiMode").value || "smart");
+    fd.append("limit", String(appState.reassocPageSize));
+    fd.append("offset", "0");
+
+    $("reassocFooterInfo").textContent = `Analisi del file "${file.name}" e riassociazione Codici SAP in corso...`;
+    $("reassocPreviewBody").innerHTML = `<tr><td colspan="5" class="empty-state">Analisi file e ricerca Codici Materiale SAP in corso...</td></tr>`;
+    $("btnExportReassociated").disabled = true;
+
+    try {
+      const data = await apiFetch("/api/supplier-catalog/reassociate/upload", {
+        method: "POST",
+        body: fd,
+      });
+      appState.reassocLoaded = true;
+      appState.reassocFilename = data.filename || file.name;
+      appState.reassocOffset = 0;
+      $("reassocStatusFilter").value = "all";
+      $("reassocSearch").value = "";
+      syncReassocDescColOptions(data.orig_headers, data.desc_col);
+      renderReassociatePreview(data);
+      const c = data.counts || {};
+      showToast(
+        `File analizzato: ${c.matched || 0} associati, ${c.multi || 0} multi-codice, ${c.unmatched || 0} non trovati (su ${c.total || 0} righe).`,
+        (c.unmatched || 0) === 0 ? "success" : "info"
+      );
+    } catch (err) {
+      appState.reassocLoaded = false;
+      $("reassocFooterInfo").textContent = `Errore: ${err.message}`;
+      $("reassocPreviewBody").innerHTML = `<tr><td colspan="5" class="empty-state">${esc(err.message)}</td></tr>`;
+      showToast(err.message, "error");
+    }
+  }
+
+  async function loadReassociatePreview(resetPage = false) {
+    if (!appState.reassocLoaded) return;
+    if (resetPage) appState.reassocOffset = 0;
+
+    const params = new URLSearchParams({
+      desc_col: String(Number($("reassocDescCol").value) || 3),
+      multi_mode: $("reassocMultiMode").value || "smart",
+      status_filter: $("reassocStatusFilter").value || "all",
+      limit: String(appState.reassocPageSize),
+      offset: String(appState.reassocOffset || 0),
+    });
+    const q = $("reassocSearch").value.trim();
+    if (q) params.set("q", q);
+
+    try {
+      const data = await apiFetch(`/api/supplier-catalog/reassociate/preview?${params.toString()}`);
+      syncReassocDescColOptions(data.orig_headers, data.desc_col);
+      renderReassociatePreview(data);
+    } catch (err) {
+      showToast(`Errore aggiornamento anteprima: ${err.message}`, "error");
+    }
+  }
+
+  function renderReassociatePreview(data) {
+    const counts = data.counts || { total: 0, matched: 0, multi: 0, unmatched: 0 };
+    appState.reassocTotalRows = counts.total || 0;
+    appState.reassocTotalFiltered = data.total_filtered || 0;
+
+    $("reassocKpiStrip").classList.remove("hidden");
+    $("reassocFilterBar").classList.remove("hidden");
+    $("reassocKpiTotal").textContent = counts.total || 0;
+    $("reassocKpiMatched").textContent = counts.matched || 0;
+    $("reassocKpiMulti").textContent = counts.multi || 0;
+    $("reassocKpiUnmatched").textContent = counts.unmatched || 0;
+
+    const totalFilt = data.total_filtered || 0;
+    const shown = (data.rows || []).length;
+    const off = data.offset || 0;
+    const lim = data.limit || appState.reassocPageSize;
+    const startIdx = totalFilt > 0 ? off + 1 : 0;
+    const endIdx = off + shown;
+    $("reassocPreviewInfo").textContent = totalFilt > 0
+      ? `Visualizzate righe ${startIdx}–${endIdx} di ${totalFilt}`
+      : "Nessuna riga corrisponde al filtro.";
+
+    const curPage = Math.floor(off / Math.max(1, lim)) + 1;
+    const totalPages = Math.max(1, Math.ceil(totalFilt / Math.max(1, lim)));
+    $("reassocPageIndicator").textContent = `Pag. ${curPage} / ${totalPages}`;
+    $("btnReassocPrev").disabled = off <= 0;
+    $("btnReassocNext").disabled = !data.has_more;
+
+    const insertIdx = Number(data.insert_idx ?? 2);
+    const insColLetter = excelColLetter(insertIdx + 1);
+    const descAfterLetter = excelColLetter(insertIdx + 2);
+    $("reassocFooterInfo").innerHTML =
+      `File pronto: <strong>${esc(data.filename || "")}</strong> — colonna <code>Codice Materiale SAP</code> inserita in <strong>Colonna ${esc(insColLetter)}</strong> (davanti alla descrizione spostata in Colonna ${esc(descAfterLetter)}).`;
+
+    if (!appState.exportInFlight) {
+      $("btnExportReassociated").disabled = (counts.total || 0) === 0;
+    }
+
+    const headers = data.output_headers || [];
+    $("reassocPreviewHead").innerHTML = `<tr>${headers
+      .map((h, idx) => {
+        const letter = excelColLetter(idx + 1);
+        const cls = idx === insertIdx ? ` class="th-sap-inserted"` : "";
+        return `<th${cls}>${esc(letter)} — ${esc(h || `Colonna ${letter}`)}</th>`;
+      })
+      .join("")}</tr>`;
+
+    const tbody = $("reassocPreviewBody");
+    const rows = data.rows || [];
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="${Math.max(1, headers.length)}" class="empty-state">Nessuna riga corrisponde ai filtri selezionati.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = rows
+      .map((r) => {
+        const cells = r.cells || [];
+        return `<tr>${cells
+          .map((val, idx) => {
+            if (idx === insertIdx) {
+              const cls =
+                r.match_status === "matched"
+                  ? "td-sap-matched"
+                  : r.match_status === "multi"
+                  ? "td-sap-multi"
+                  : "td-sap-unmatched";
+              const txt = val ? `<code>${esc(val)}</code>` : "<span>NON TROVATO</span>";
+              return `<td class="${cls}">${txt}</td>`;
+            }
+            return `<td>${esc(val)}</td>`;
+          })
+          .join("")}</tr>`;
+      })
+      .join("");
+  }
+
+  function triggerExportReassociated(btn) {
+    if (!appState.reassocLoaded) {
+      showToast("Carica prima un file Excel verificato.", "error");
+      return;
+    }
+    const params = new URLSearchParams({
+      desc_col: String(Number($("reassocDescCol").value) || 3),
+      multi_mode: $("reassocMultiMode").value || "smart",
+    });
+    const baseStem = (appState.reassocFilename || "Elenco_Fornitori").replace(/\.[^.]+$/, "");
+    const fname = `${baseStem}_con_Codice_SAP.xlsx`;
+    return downloadBinaryFile(
+      `/api/export/supplier-catalog/reassociate?${params.toString()}`,
+      fname,
+      btn,
+      "Generazione Excel SAP..."
+    );
+  }
+
+  // =========================================================================
   // EVENT BINDINGS
   // =========================================================================
   function bindEvents() {
@@ -1353,13 +1564,25 @@
     $("btnExportUnified").addEventListener("click", (e) => triggerExportExcel(e.currentTarget));
     $("btnExportUnifiedFiltered").addEventListener("click", (e) => triggerExportExcelFiltered(e.currentTarget));
 
-    // Supplier catalog preparation & export modal
-    $("btnSupplierListHeader").addEventListener("click", openSupplierCatalogModal);
-    if ($("btnSupplierListUnified")) {
-      $("btnSupplierListUnified").addEventListener("click", openSupplierCatalogModal);
+    // Supplier catalog preparation & SAP re-association modal
+    $("btnSupplierListHeader").addEventListener("click", () => openSupplierCatalogModal("export"));
+    if ($("btnReassociateSapHeader")) {
+      $("btnReassociateSapHeader").addEventListener("click", () => openSupplierCatalogModal("reassociate"));
     }
+    if ($("btnSupplierListUnified")) {
+      $("btnSupplierListUnified").addEventListener("click", () => openSupplierCatalogModal("export"));
+    }
+    if ($("btnReassociateSapUnified")) {
+      $("btnReassociateSapUnified").addEventListener("click", () => openSupplierCatalogModal("reassociate"));
+    }
+    document.querySelectorAll(".sup-mode-pill").forEach((pill) => {
+      pill.addEventListener("click", () => switchSupplierModalMode(pill.dataset.supMode));
+    });
     $("btnCloseSupplierModal").addEventListener("click", closeSupplierCatalogModal);
     $("btnCloseSupplierModal2").addEventListener("click", closeSupplierCatalogModal);
+    if ($("btnCloseSupplierModal3")) {
+      $("btnCloseSupplierModal3").addEventListener("click", closeSupplierCatalogModal);
+    }
     $("supplierCatalogModal").addEventListener("click", (e) => {
       if (e.target === $("supplierCatalogModal")) closeSupplierCatalogModal();
     });
@@ -1399,6 +1622,30 @@
       }
     });
     $("btnExportSupplierCatalog").addEventListener("click", (e) => triggerExportSupplierCatalog(e.currentTarget));
+
+    // Re-associate SAP controls
+    $("inpReassocFile").addEventListener("change", (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (f) uploadReassociateFile(f);
+    });
+    $("reassocDescCol").addEventListener("change", () => loadReassociatePreview(true));
+    $("reassocMultiMode").addEventListener("change", () => loadReassociatePreview(true));
+    $("reassocStatusFilter").addEventListener("change", () => loadReassociatePreview(true));
+    $("reassocSearch").addEventListener("input", () => {
+      clearTimeout(appState.reassocSearchTimer);
+      appState.reassocSearchTimer = setTimeout(() => loadReassociatePreview(true), 220);
+    });
+    $("btnReassocPrev").addEventListener("click", () => {
+      appState.reassocOffset = Math.max(0, appState.reassocOffset - appState.reassocPageSize);
+      loadReassociatePreview(false);
+    });
+    $("btnReassocNext").addEventListener("click", () => {
+      if (appState.reassocOffset + appState.reassocPageSize < appState.reassocTotalFiltered) {
+        appState.reassocOffset += appState.reassocPageSize;
+        loadReassociatePreview(false);
+      }
+    });
+    $("btnExportReassociated").addEventListener("click", (e) => triggerExportReassociated(e.currentTarget));
 
     // Unified table traffic-light pills, multi-filters & pagination
     document.querySelectorAll(".traffic-pill").forEach((pill) => {

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Controllo Codifica Articoli SAP — Deduplicazione Locale</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%231d4ed8'><rect x='2' y='2' width='8' height='8' rx='2'/><rect x='14' y='2' width='8' height='8' rx='2'/><rect x='14' y='14' width='8' height='8' rx='2'/></svg>" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261230a" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261230c" />
 </head>
 <body>
   <header class="topbar">
@@ -34,6 +34,9 @@
         </span>
         <button id="btnSupplierListHeader" class="btn btn-success" disabled title="Prepara ed esporta in Excel l'elenco con Nome Fornitore, Codice Materiale Fornitore e Nostra Descrizione">
           Elenco Fornitori (.xlsx)
+        </button>
+        <button id="btnReassociateSapHeader" class="btn btn-secondary" disabled title="Importa l'Excel verificato e inserisci la colonna Codice Materiale SAP davanti alla colonna C">
+          Riassocia SAP (.xlsx)
         </button>
         <button id="btnExportHeader" class="btn btn-primary" disabled>
           Esporta Excel (.xlsx)
@@ -495,6 +498,9 @@
             <button type="button" id="btnSupplierListUnified" class="btn btn-success" disabled title="Prepara ed esporta in Excel l'elenco con Nome Fornitore, Codice Materiale Fornitore e Nostra Descrizione">
               Prepara Elenco Fornitori (.xlsx)
             </button>
+            <button type="button" id="btnReassociateSapUnified" class="btn btn-secondary" disabled title="Importa l'Excel verificato e inserisci la colonna Codice Materiale SAP davanti alla colonna C">
+              Riassocia Codice SAP (.xlsx)
+            </button>
             <button type="button" id="btnExportUnifiedFiltered" class="btn btn-secondary">
               Esporta Solo Filtrati (.xlsx)
             </button>
@@ -763,113 +769,230 @@
   </div>
 
   <!-- =================================================================== -->
-  <!-- MODAL PREPARAZIONE & EXPORT ELENCO FORNITORI / CODICE / DESCRIZIONE -->
+  <!-- MODAL ELENCO FORNITORI: ESPORTA & RIASSOCIA CODICE MATERIALE SAP    -->
   <!-- =================================================================== -->
   <div id="supplierCatalogModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="supModalTitle">
     <div class="modal-card modal-card-wide">
       <div class="modal-head">
         <div>
-          <h2 id="supModalTitle">Prepara ed Esporta Elenco Fornitori &amp; Materiali</h2>
+          <h2 id="supModalTitle">Elenco Fornitori &amp; Riassociazione Codice Materiale SAP</h2>
           <p class="muted">
-            Prepara l'elenco pulito con <strong>Nome Fornitore</strong>, <strong>Codice Materiale Fornitore</strong> e <strong>Nostra Descrizione</strong> prima di esportarlo in Excel.
+            Esporta l'elenco pulito (Fornitore, Codice Fornitore, Nostra Descrizione) oppure re-importa il file verificato per riassociare il <strong>Codice Materiale SAP</strong> davanti alla colonna C.
           </p>
         </div>
         <button type="button" id="btnCloseSupplierModal" class="btn btn-secondary btn-sm">✕ Chiudi</button>
       </div>
 
-      <!-- Mini KPI -->
-      <div class="sup-kpi-grid">
-        <div class="sup-kpi-card">
-          <span class="sup-kpi-label">Righe pronte</span>
-          <strong id="supKpiTotal" class="sup-kpi-val">0</strong>
+      <!-- Switch 2 modalità nel modal -->
+      <div class="sup-mode-tabs">
+        <button type="button" class="sup-mode-pill active" data-sup-mode="export">
+          1. Prepara ed Esporta Elenco Fornitori
+        </button>
+        <button type="button" class="sup-mode-pill" data-sup-mode="reassociate">
+          2. Riassocia Codice SAP da Excel (davanti a Col. C)
+        </button>
+      </div>
+
+      <!-- =============================================================== -->
+      <!-- PANNELLO 1: PREPARA ED ESPORTA ELENCO FORNITORI                 -->
+      <!-- =============================================================== -->
+      <div id="supPanelExport" class="sup-mode-panel active">
+        <!-- Mini KPI -->
+        <div class="sup-kpi-grid">
+          <div class="sup-kpi-card">
+            <span class="sup-kpi-label">Righe pronte</span>
+            <strong id="supKpiTotal" class="sup-kpi-val">0</strong>
+          </div>
+          <div class="sup-kpi-card">
+            <span class="sup-kpi-label">Fornitori distinti</span>
+            <strong id="supKpiSuppliers" class="sup-kpi-val">0</strong>
+          </div>
+          <div class="sup-kpi-card sup-kpi-ok">
+            <span class="sup-kpi-label">Con cod. fornitore</span>
+            <strong id="supKpiWithCode" class="sup-kpi-val">0</strong>
+          </div>
+          <div class="sup-kpi-card sup-kpi-warn">
+            <span class="sup-kpi-label">Senza cod. fornitore</span>
+            <strong id="supKpiWithoutCode" class="sup-kpi-val">0</strong>
+          </div>
         </div>
-        <div class="sup-kpi-card">
-          <span class="sup-kpi-label">Fornitori distinti</span>
-          <strong id="supKpiSuppliers" class="sup-kpi-val">0</strong>
+
+        <!-- Filtri e opzioni preparazione -->
+        <div class="sup-controls">
+          <div class="sup-filters-row">
+            <select id="supScope" title="Origine descrizioni">
+              <option value="all">Tutti gli articoli caricati</option>
+              <option value="master_remapped">Anagrafica bonificata (descrizione Master per cloni approvati)</option>
+            </select>
+            <select id="supFilterCompany" title="Filtra per azienda">
+              <option value="all">Azienda: Tutte</option>
+            </select>
+            <select id="supFilterSupplier" title="Filtra per fornitore">
+              <option value="all">Fornitore: Tutti</option>
+            </select>
+            <select id="supSortBy" title="Ordine righe Excel">
+              <option value="supplier">Ordina: Nome Fornitore (A→Z)</option>
+              <option value="supplier_code">Ordina: Cod. Mat. Fornitore (A→Z)</option>
+              <option value="description">Ordina: Nostra Descrizione (A→Z)</option>
+            </select>
+            <input id="supSearch" type="search" placeholder="Cerca fornitore, codice fornitore o descrizione..." />
+            <button type="button" id="btnResetSupFilters" class="btn btn-secondary btn-sm">Azzera</button>
+          </div>
+
+          <div class="sup-toggles-row">
+            <label class="checkbox-inline">
+              <input id="supOnlyWithCode" type="checkbox" />
+              Solo righe con <code>Codice Materiale Fornitore</code> valorizzato
+            </label>
+            <label class="checkbox-inline">
+              <input id="supDeduplicate" type="checkbox" />
+              Accorpa righe 100% identiche (lascia deselezionato per mantenere tutte le varianti e ripetizioni)
+            </label>
+            <span id="supDedupNote" class="help"></span>
+          </div>
         </div>
-        <div class="sup-kpi-card sup-kpi-ok">
-          <span class="sup-kpi-label">Con cod. fornitore</span>
-          <strong id="supKpiWithCode" class="sup-kpi-val">0</strong>
+
+        <!-- Paginazione anteprima -->
+        <div class="unified-pagination mt-12">
+          <div id="supPreviewInfo" class="help">Preparazione elenco in corso...</div>
+          <div class="btn-row">
+            <button type="button" id="btnSupPrev" class="btn btn-secondary btn-sm" disabled>◀ Precedente</button>
+            <span id="supPageIndicator" class="help">Pag. 1 / 1</span>
+            <button type="button" id="btnSupNext" class="btn btn-secondary btn-sm" disabled>Successiva ▶</button>
+          </div>
         </div>
-        <div class="sup-kpi-card sup-kpi-warn">
-          <span class="sup-kpi-label">Senza cod. fornitore</span>
-          <strong id="supKpiWithoutCode" class="sup-kpi-val">0</strong>
+
+        <!-- Anteprima tabellare delle 3 colonne -->
+        <div class="sup-preview-table-wrap mt-12">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:28%;">Nome Fornitore</th>
+                <th style="width:22%;">Codice Materiale Fornitore</th>
+                <th style="width:50%;">Nostra Descrizione</th>
+              </tr>
+            </thead>
+            <tbody id="supPreviewBody">
+              <tr><td colspan="3" class="empty-state">Preparazione elenco in corso...</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="wiz-footer">
+          <span class="help">Il foglio Excel esportato conterrà tutte le varianti sulle 3 colonne: <strong>Nome Fornitore</strong>, <strong>Codice Materiale Fornitore</strong> e <strong>Nostra Descrizione</strong>.</span>
+          <div class="btn-row">
+            <button type="button" id="btnCloseSupplierModal2" class="btn btn-secondary">Chiudi</button>
+            <button type="button" id="btnExportSupplierCatalog" class="btn btn-success">
+              ⬇ Esporta in Excel (.xlsx)
+            </button>
+          </div>
         </div>
       </div>
 
-      <!-- Filtri e opzioni preparazione -->
-      <div class="sup-controls">
-        <div class="sup-filters-row">
-          <select id="supScope" title="Origine descrizioni">
-            <option value="all">Tutti gli articoli caricati</option>
-            <option value="master_remapped">Anagrafica bonificata (descrizione Master per cloni approvati)</option>
-          </select>
-          <select id="supFilterCompany" title="Filtra per azienda">
-            <option value="all">Azienda: Tutte</option>
-          </select>
-          <select id="supFilterSupplier" title="Filtra per fornitore">
-            <option value="all">Fornitore: Tutti</option>
-          </select>
-          <select id="supSortBy" title="Ordine righe Excel">
-            <option value="supplier">Ordina: Nome Fornitore (A→Z)</option>
-            <option value="supplier_code">Ordina: Cod. Mat. Fornitore (A→Z)</option>
-            <option value="description">Ordina: Nostra Descrizione (A→Z)</option>
-          </select>
-          <input id="supSearch" type="search" placeholder="Cerca fornitore, codice fornitore o descrizione..." />
-          <button type="button" id="btnResetSupFilters" class="btn btn-secondary btn-sm">Azzera</button>
+      <!-- =============================================================== -->
+      <!-- PANNELLO 2: RIASSOCIA CODICE MATERIALE SAP DA EXCEL VERIFICATO  -->
+      <!-- =============================================================== -->
+      <div id="supPanelReassociate" class="sup-mode-panel">
+        <div class="sup-controls">
+          <div class="reassoc-upload-row">
+            <div class="field" style="flex:1; min-width:260px;">
+              <label for="inpReassocFile"><strong>1. Carica il file Excel verificato</strong> (con descrizione fornitore e % di combaciamento)</label>
+              <input id="inpReassocFile" type="file" accept=".xlsx,.xlsm" />
+            </div>
+            <div class="field" style="min-width:210px;">
+              <label for="reassocDescCol">Colonna con la nostra descrizione</label>
+              <select id="reassocDescCol">
+                <option value="3" selected>Colonna C (predefinita)</option>
+                <option value="1">Colonna A</option>
+                <option value="2">Colonna B</option>
+                <option value="4">Colonna D</option>
+                <option value="5">Colonna E</option>
+              </select>
+            </div>
+            <div class="field" style="min-width:250px;">
+              <label for="reassocMultiMode">Se più codici SAP hanno la stessa descrizione</label>
+              <select id="reassocMultiMode">
+                <option value="smart" selected>Automatico (1-a-1 se righe = codici, altrimenti tutti)</option>
+                <option value="all">Elenca tutti i codici SAP separati da |</option>
+                <option value="first_priority">Solo il codice SAP prioritario (Master)</option>
+              </select>
+            </div>
+          </div>
+          <div class="help">
+            Il software cerca il <strong>Codice Materiale SAP</strong> partendo dalla descrizione in <strong>Colonna C</strong> (e usando Fornitore in A + Codice Fornitore in B per distinguere eventuali omonimi) e inserisce la nuova colonna <code>Codice Materiale SAP</code> <strong>subito davanti alla colonna C</strong>, mantenendo tutte le colonne aggiunte (descrizione fornitore, % combaciamento, ecc.).
+          </div>
         </div>
 
-        <div class="sup-toggles-row">
-          <label class="checkbox-inline">
-            <input id="supOnlyWithCode" type="checkbox" />
-            Solo righe con <code>Codice Materiale Fornitore</code> valorizzato
-          </label>
-          <label class="checkbox-inline">
-            <input id="supDeduplicate" type="checkbox" />
-            Accorpa righe 100% identiche (lascia deselezionato per mantenere tutte le varianti e ripetizioni)
-          </label>
-          <span id="supDedupNote" class="help"></span>
+        <!-- Mini KPI riassociazione -->
+        <div id="reassocKpiStrip" class="sup-kpi-grid mt-12 hidden">
+          <div class="sup-kpi-card">
+            <span class="sup-kpi-label">Righe nel file</span>
+            <strong id="reassocKpiTotal" class="sup-kpi-val">0</strong>
+          </div>
+          <div class="sup-kpi-card sup-kpi-ok">
+            <span class="sup-kpi-label">Associati (1 codice SAP)</span>
+            <strong id="reassocKpiMatched" class="sup-kpi-val">0</strong>
+          </div>
+          <div class="sup-kpi-card sup-kpi-warn">
+            <span class="sup-kpi-label">Multi-codice SAP</span>
+            <strong id="reassocKpiMulti" class="sup-kpi-val">0</strong>
+          </div>
+          <div class="sup-kpi-card sup-kpi-err">
+            <span class="sup-kpi-label">Non trovati</span>
+            <strong id="reassocKpiUnmatched" class="sup-kpi-val">0</strong>
+          </div>
         </div>
-      </div>
 
-      <!-- Paginazione anteprima -->
-      <div class="unified-pagination mt-12">
-        <div id="supPreviewInfo" class="help">Preparazione elenco in corso...</div>
-        <div class="btn-row">
-          <button type="button" id="btnSupPrev" class="btn btn-secondary btn-sm" disabled>◀ Precedente</button>
-          <span id="supPageIndicator" class="help">Pag. 1 / 1</span>
-          <button type="button" id="btnSupNext" class="btn btn-secondary btn-sm" disabled>Successiva ▶</button>
+        <!-- Filtri & paginazione anteprima riassociazione -->
+        <div id="reassocFilterBar" class="unified-pagination mt-12 hidden">
+          <div class="sup-filters-row" style="flex:1;">
+            <select id="reassocStatusFilter">
+              <option value="all">Stato: Tutti</option>
+              <option value="matched">Solo Associati (Verde)</option>
+              <option value="multi">Solo Multi-codice (Arancio)</option>
+              <option value="unmatched">Solo Non trovati (Rosso)</option>
+            </select>
+            <input id="reassocSearch" type="search" placeholder="Cerca codice SAP, fornitore, descrizione..." />
+            <span id="reassocPreviewInfo" class="help"></span>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btnReassocPrev" class="btn btn-secondary btn-sm" disabled>◀ Precedente</button>
+            <span id="reassocPageIndicator" class="help">Pag. 1 / 1</span>
+            <button type="button" id="btnReassocNext" class="btn btn-secondary btn-sm" disabled>Successiva ▶</button>
+          </div>
         </div>
-      </div>
 
-      <!-- Anteprima tabellare delle 3 colonne -->
-      <div class="sup-preview-table-wrap mt-12">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th style="width:28%;">Nome Fornitore</th>
-              <th style="width:22%;">Codice Materiale Fornitore</th>
-              <th style="width:50%;">Nostra Descrizione</th>
-            </tr>
-          </thead>
-          <tbody id="supPreviewBody">
-            <tr><td colspan="3" class="empty-state">Preparazione elenco in corso...</td></tr>
-          </tbody>
-        </table>
-      </div>
+        <!-- Anteprima tabellare file risultante -->
+        <div class="sup-preview-table-wrap mt-12">
+          <table class="data-table">
+            <thead id="reassocPreviewHead">
+              <tr>
+                <th>Col. A</th>
+                <th>Col. B</th>
+                <th class="th-sap-inserted">Col. C — Codice Materiale SAP (nuova)</th>
+                <th>Col. D — (ex Col. C) Nostra Descrizione</th>
+                <th>Col. E+ — Colonne aggiunte</th>
+              </tr>
+            </thead>
+            <tbody id="reassocPreviewBody">
+              <tr><td colspan="5" class="empty-state">Seleziona sopra il file Excel verificato (<code>.xlsx</code>) per vedere l'anteprima con il <strong>Codice Materiale SAP</strong> riassociato davanti alla colonna C.</td></tr>
+            </tbody>
+          </table>
+        </div>
 
-      <div class="wiz-footer">
-        <span class="help">Il foglio Excel esportato conterrà tutte le varianti sulle 3 colonne: <strong>Nome Fornitore</strong>, <strong>Codice Materiale Fornitore</strong> e <strong>Nostra Descrizione</strong>.</span>
-        <div class="btn-row">
-          <button type="button" id="btnCloseSupplierModal2" class="btn btn-secondary">Chiudi</button>
-          <button type="button" id="btnExportSupplierCatalog" class="btn btn-success">
-            ⬇ Esporta in Excel (.xlsx)
-          </button>
+        <div class="wiz-footer">
+          <span id="reassocFooterInfo" class="help">Nessun file caricato. Seleziona un file <code>.xlsx</code> per preparare l'export con Codice Materiale SAP.</span>
+          <div class="btn-row">
+            <button type="button" id="btnCloseSupplierModal3" class="btn btn-secondary">Chiudi</button>
+            <button type="button" id="btnExportReassociated" class="btn btn-success" disabled>
+              ⬇ Scarica Excel con Codice SAP (.xlsx)
+            </button>
+          </div>
         </div>
       </div>
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261230b"></script>
+  <script src="/static/app.js?v=20261230c"></script>
 </body>
 </html>

@@ -475,5 +475,118 @@ def test_supplier_catalog_preview_and_excel_export() -> None:
     state.clear_all()
 
 
+def test_reassociate_sap_codes_before_column_c_and_preserve_extra_columns() -> None:
+    client.post("/api/companies/load-demo")
+
+    # Build an enriched Excel workbook matching the user's real workflow:
+    # Col A: Nome Fornitore, Col B: Codice Materiale Fornitore, Col C: Nostra Descrizione,
+    # Col D: Descrizione Fornitore, Col E: % Combaciamento
+    wb_in = openpyxl.Workbook()
+    ws_in = wb_in.active
+    ws_in.title = "Verifica_Fornitori"
+    ws_in.append([
+        "Nome Fornitore",
+        "Codice Materiale Fornitore",
+        "Nostra Descrizione",
+        "Descrizione Fornitore",
+        "% Combaciamento",
+    ])
+    sample_rows = [
+        # 1. Exact 3-way match -> A.100055000010
+        ("INOXPA ITALIA S.R.L.", "IXP-TC50-PG", "RACCORDO PORTAGOMMA CLAMP DN50 AISI 316L", "Portagomma Clamp DN50 316L", 0.98),
+        # 2 & 3. Two rows with same supplier + code + description matching A.100055000002 & I1000550000002 -> smart 1-to-1!
+        ("VA.PO.RU.SA. Spa", "550000037", "SERBATOIO VASO ESPANSIONE 8 LT", "Vaso espansione 8L", 0.95),
+        ("VA.PO.RU.SA. Spa", "550000037", "SERBATOIO VASO ESPANSIONE 8 LT", "Vaso espansione 8L", 0.95),
+        # 4. Description-only match (missing supplier & supplier code) -> A.100055000031
+        ("", "", "CURVA 90 GRADI CLAMP DN25 AISI 304", "Curva 90 Clamp DN25 304", 0.915),
+        # 5. Unmatched description
+        ("ALTRO FORNITORE SRL", "XYZ-999", "ARTICOLO INESISTENTE NEL CATALOGO", "Descrizione esterna", 0.12),
+    ]
+    for r_idx, row_vals in enumerate(sample_rows, start=2):
+        ws_in.append(list(row_vals))
+        ws_in.cell(r_idx, 5).number_format = "0.0%"
+
+    buf_in = io.BytesIO()
+    wb_in.save(buf_in)
+
+    # 1. Upload enriched Excel for preview
+    r_up = client.post(
+        "/api/supplier-catalog/reassociate/upload",
+        files={
+            "excel_file": (
+                "Elenco_Verificato.xlsx",
+                buf_in.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"desc_col": "3", "multi_mode": "smart"},
+    )
+    assert r_up.status_code == 200
+    up = r_up.json()
+    assert up["insert_idx"] == 2  # Inserted right before Col C (index 2 -> new Col C!)
+    assert up["output_headers"] == [
+        "Nome Fornitore",
+        "Codice Materiale Fornitore",
+        "Codice Materiale SAP",
+        "Nostra Descrizione",
+        "Descrizione Fornitore",
+        "% Combaciamento",
+    ]
+    assert up["counts"] == {"total": 5, "matched": 4, "multi": 0, "unmatched": 1}
+    assert up["rows"][0]["sap_code"] == "A.100055000010"
+    assert up["rows"][0]["cells"][5] == "98%"
+    assert up["rows"][1]["sap_code"] == "A.100055000002"
+    assert up["rows"][2]["sap_code"] == "I1000550000002"
+    assert up["rows"][3]["sap_code"] == "A.100055000031"
+    assert up["rows"][3]["cells"][5] == "91.5%"
+    assert up["rows"][4]["match_status"] == "unmatched"
+    assert up["rows"][4]["sap_code"] == ""
+
+    # 2. Preview with multi_mode=all lists both SAP codes separated by ' | '
+    r_all = client.get("/api/supplier-catalog/reassociate/preview?desc_col=3&multi_mode=all")
+    assert r_all.status_code == 200
+    all_data = r_all.json()
+    assert all_data["counts"]["multi"] == 2
+    assert all_data["rows"][1]["sap_code"] == "A.100055000002 | I1000550000002"
+
+    # 3. Preview filtered to unmatched only
+    r_unm = client.get("/api/supplier-catalog/reassociate/preview?status_filter=unmatched")
+    assert r_unm.status_code == 200
+    assert r_unm.json()["total_filtered"] == 1
+    assert r_unm.json()["rows"][0]["cells"][3] == "ARTICOLO INESISTENTE NEL CATALOGO"
+
+    # 4. Export final Excel with Codice Materiale SAP inserted in Col C (front of old Col C)
+    r_exp = client.get("/api/export/supplier-catalog/reassociate?desc_col=3&multi_mode=smart")
+    assert r_exp.status_code == 200
+    assert "Elenco_Verificato_con_Codice_SAP.xlsx" in r_exp.headers.get("content-disposition", "")
+
+    wb_out = openpyxl.load_workbook(io.BytesIO(r_exp.content))
+    assert wb_out.sheetnames == ["Verifica_Fornitori"]
+    ws_out = wb_out["Verifica_Fornitori"]
+    assert "ElencoConCodiceSAP" in ws_out.tables
+    out_headers = [ws_out.cell(1, c).value for c in range(1, ws_out.max_column + 1)]
+    assert out_headers == [
+        "Nome Fornitore",
+        "Codice Materiale Fornitore",
+        "Codice Materiale SAP",
+        "Nostra Descrizione",
+        "Descrizione Fornitore",
+        "% Combaciamento",
+    ]
+    assert ws_out.max_row == 6  # Header + 5 rows
+    assert ws_out["C2"].value == "A.100055000010"
+    assert ws_out["D2"].value == "RACCORDO PORTAGOMMA CLAMP DN50 AISI 316L"
+    assert ws_out["E2"].value == "Portagomma Clamp DN50 316L"
+    assert ws_out["F2"].value == 0.98
+    assert ws_out["F2"].number_format == "0.0%"
+    assert ws_out["C3"].value == "A.100055000002"
+    assert ws_out["C4"].value == "I1000550000002"
+    assert ws_out["C5"].value == "A.100055000031"
+    assert ws_out["C6"].value in ("", None)
+
+    state.clear_all()
+
+
+
 
 

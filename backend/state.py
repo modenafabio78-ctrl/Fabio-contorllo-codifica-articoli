@@ -50,6 +50,7 @@ class AppState:
         self.clusters: list[DuplicateCluster] = []
         self.last_stats: dict[str, Any] = {}
         self.progress: dict[str, Any] = {"running": False, "message": "", "current": 0, "total": 100}
+        self.reassociate_upload: Optional[dict[str, Any]] = None
 
         self._restore_from_disk()
 
@@ -150,6 +151,7 @@ class AppState:
         self.company_materials.clear()
         self.clusters = []
         self.last_stats = {}
+        self.reassociate_upload = None
         self.priority_order = list(
             self.domain_engine.dictionary.get("default_priority_order", ["A.", "11", "I", "W"])
         )

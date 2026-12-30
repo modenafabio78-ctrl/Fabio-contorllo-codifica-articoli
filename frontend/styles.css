@@ -1440,6 +1440,96 @@ select:focus {
   color: var(--amber);
 }
 
+.sup-kpi-err {
+  background: var(--crimson-bg);
+  border-color: var(--crimson-border);
+}
+
+.sup-kpi-err .sup-kpi-val {
+  color: var(--crimson);
+}
+
+.sup-mode-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.sup-mode-pill {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--text-muted);
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.sup-mode-pill.active {
+  background: var(--emerald);
+  border-color: var(--emerald);
+  color: #ffffff;
+}
+
+.sup-mode-panel {
+  display: none;
+}
+
+.sup-mode-panel.active {
+  display: block;
+}
+
+.reassoc-upload-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+}
+
+.reassoc-upload-row select,
+.reassoc-upload-row input[type="file"] {
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: #ffffff;
+  font-size: 13px;
+  width: 100%;
+}
+
+.th-sap-inserted {
+  background: #dbeafe !important;
+  color: #1e3a8a !important;
+  border-left: 2px solid #2563eb;
+  border-right: 2px solid #2563eb;
+}
+
+.td-sap-matched {
+  background: #ecfdf5;
+  color: #065f46;
+  font-weight: 700;
+  border-left: 2px solid #10b981;
+  border-right: 2px solid #10b981;
+}
+
+.td-sap-multi {
+  background: #fffbeb;
+  color: #92400e;
+  font-weight: 700;
+  border-left: 2px solid #f59e0b;
+  border-right: 2px solid #f59e0b;
+}
+
+.td-sap-unmatched {
+  background: #fef2f2;
+  color: #991b1b;
+  font-weight: 600;
+  border-left: 2px solid #ef4444;
+  border-right: 2px solid #ef4444;
+}
+
 .sup-controls {
   background: var(--surface-alt);
   border: 1px solid var(--border);
@@ -1484,7 +1574,7 @@ select:focus {
 
 .sup-preview-table-wrap {
   max-height: 44vh;
-  overflow-y: auto;
+  overflow: auto;
   border: 1px solid var(--border);
   border-radius: 8px;
 }
@@ -1501,7 +1591,8 @@ select:focus {
   .form-row-2,
   .file-drop-row,
   .wiz-model-grid,
-  .wizard-steps-bar {
+  .wizard-steps-bar,
+  .sup-mode-tabs {
     grid-template-columns: 1fr;
   }
   .kpi-grid,

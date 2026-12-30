@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
+import re
 import subprocess
 import time
 from collections import Counter
@@ -17,8 +18,10 @@ from fastapi.staticfiles import StaticFiles
 from backend.demo_data import generate_demo_company_pairs
 from backend.excel_exporter import (
     build_export_workbook,
+    build_reassociated_workbook,
     build_supplier_catalog_rows,
     build_supplier_catalog_workbook,
+    reassociate_sap_codes_in_excel,
 )
 from backend.excel_parser import parse_company_pair
 from backend.unified_table import build_unified_table
@@ -845,6 +848,210 @@ async def export_supplier_catalog_excel(
         if is_filtered
         else "Elenco_Fornitori_Codici_Descrizioni.xlsx"
     )
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def _format_reassociate_preview_response(
+    result: dict[str, Any],
+    filename: str,
+    status_filter: str = "all",
+    q: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    rows = result["rows"]
+    sf = (status_filter or "all").strip().lower()
+    if sf and sf != "all":
+        rows = [r for r in rows if r["match_status"] == sf]
+    if q and q.strip():
+        ql = q.strip().lower()
+        rows = [
+            r for r in rows
+            if any(ql in cell_txt.lower() for cell_txt in r["preview_values"])
+        ]
+
+    total_filtered = len(rows)
+    safe_offset = max(0, offset)
+    if limit and limit > 0:
+        safe_limit = min(limit, 1000)
+        page = rows[safe_offset : safe_offset + safe_limit]
+    else:
+        safe_limit = total_filtered
+        page = rows[safe_offset:]
+
+    return {
+        "filename": filename,
+        "sheet_name": result["sheet_name"],
+        "desc_col": result["desc_col"],
+        "insert_idx": result["insert_idx"],
+        "orig_headers": result["orig_headers"],
+        "output_headers": result["output_headers"],
+        "counts": result["counts"],
+        "total_filtered": total_filtered,
+        "limit": safe_limit,
+        "offset": safe_offset,
+        "has_more": (safe_offset + len(page)) < total_filtered,
+        "rows": [
+            {
+                "cells": r["preview_values"],
+                "sap_code": r["sap_code"],
+                "match_status": r["match_status"],
+                "match_source": r["match_source"],
+                "candidates_count": r["candidates_count"],
+            }
+            for r in page
+        ],
+    }
+
+
+@app.post("/api/supplier-catalog/reassociate/upload")
+async def upload_reassociate_excel(
+    excel_file: UploadFile = File(...),
+    desc_col: int = Form(3),
+    multi_mode: str = Form("smart"),
+    limit: int = Form(100),
+    offset: int = Form(0),
+) -> dict[str, Any]:
+    mats = state.all_materials()
+    if not mats:
+        raise HTTPException(
+            status_code=400,
+            detail="Nessun articolo caricato nella sessione: carica prima le anagrafiche nello Step 1.",
+        )
+
+    raw_bytes = await excel_file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Il file Excel selezionato è vuoto.")
+
+    filename = excel_file.filename or "Elenco_Verificato.xlsx"
+    try:
+        result = await asyncio.to_thread(
+            reassociate_sap_codes_in_excel,
+            excel_bytes=raw_bytes,
+            materials=mats,
+            companies=list(state.companies.values()),
+            priority_order=list(state.priority_order),
+            desc_col=desc_col,
+            multi_mode=multi_mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Errore lettura file Excel: {exc}") from exc
+
+    state.reassociate_upload = {"filename": filename, "bytes": raw_bytes}
+    return _format_reassociate_preview_response(
+        result=result,
+        filename=filename,
+        status_filter="all",
+        q=None,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/supplier-catalog/reassociate/preview")
+async def preview_reassociate_excel(
+    desc_col: int = 3,
+    multi_mode: str = "smart",
+    status_filter: str = "all",
+    q: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    mats = state.all_materials()
+    if not mats:
+        raise HTTPException(
+            status_code=400,
+            detail="Nessun articolo caricato nella sessione: carica prima le anagrafiche nello Step 1.",
+        )
+    if not state.reassociate_upload:
+        raise HTTPException(
+            status_code=400,
+            detail="Carica prima un file Excel verificato da riassociare.",
+        )
+
+    try:
+        result = await asyncio.to_thread(
+            reassociate_sap_codes_in_excel,
+            excel_bytes=state.reassociate_upload["bytes"],
+            materials=mats,
+            companies=list(state.companies.values()),
+            priority_order=list(state.priority_order),
+            desc_col=desc_col,
+            multi_mode=multi_mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Errore elaborazione file Excel: {exc}") from exc
+
+    return _format_reassociate_preview_response(
+        result=result,
+        filename=state.reassociate_upload["filename"],
+        status_filter=status_filter,
+        q=q,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/export/supplier-catalog/reassociate")
+async def export_reassociated_excel(
+    desc_col: int = 3,
+    multi_mode: str = "smart",
+) -> Response:
+    mats = state.all_materials()
+    if not mats:
+        raise HTTPException(status_code=400, detail="Nessun articolo caricato nella sessione.")
+    if not state.reassociate_upload:
+        raise HTTPException(status_code=400, detail="Carica prima un file Excel verificato da riassociare.")
+
+    t0 = time.monotonic()
+    orig_name = state.reassociate_upload["filename"]
+    print(f"[RIASSOCIA SAP] Avvio generazione Excel da '{orig_name}'...", flush=True)
+    try:
+        result = await asyncio.to_thread(
+            reassociate_sap_codes_in_excel,
+            excel_bytes=state.reassociate_upload["bytes"],
+            materials=mats,
+            companies=list(state.companies.values()),
+            priority_order=list(state.priority_order),
+            desc_col=desc_col,
+            multi_mode=multi_mode,
+        )
+        xlsx_bytes = await asyncio.to_thread(build_reassociated_workbook, result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        print(f"[RIASSOCIA SAP] ERRORE: {exc}", flush=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Errore durante la generazione del file Excel con Codice SAP: {exc}",
+        ) from exc
+
+    elapsed = time.monotonic() - t0
+    print(
+        f"[RIASSOCIA SAP] Completato ({result['counts']['total']} righe, "
+        f"{result['counts']['matched']} associati, {result['counts']['multi']} multi, "
+        f"{result['counts']['unmatched']} non trovati) in {elapsed:.2f}s ({len(xlsx_bytes) // 1024} KB)",
+        flush=True,
+    )
+
+    stem = Path(orig_name).stem or "Elenco_Fornitori"
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_") or "Elenco_Fornitori"
+    if not safe_stem.endswith("_con_Codice_SAP"):
+        filename = f"{safe_stem}_con_Codice_SAP.xlsx"
+    else:
+        filename = f"{safe_stem}.xlsx"
+
     return Response(
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

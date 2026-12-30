@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import re
 from collections import Counter
 from typing import Any
 
@@ -12,6 +13,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.filters import AutoFilter
 from openpyxl.worksheet.table import Table, TableColumn, TableStyleInfo
 
+from backend.deduplicator import get_prefix_priority_rank
 from backend.models import CompanyDatasetSummary, DuplicateCluster, MaterialRecord
 from backend.unified_table import build_unified_table
 
@@ -868,4 +870,362 @@ def build_supplier_catalog_workbook(rows: list[dict[str, Any]]) -> bytes:
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+def _cell_to_text(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    return str(val).strip()
+
+
+def _norm_match_text(val: Any) -> str:
+    s = _cell_to_text(val)
+    if s.startswith("'="):
+        s = s[1:]
+    s = re.sub(r"\s+", " ", s).strip()
+    return s.casefold()
+
+
+def _norm_alnum_text(val: Any) -> str:
+    base = _norm_match_text(val)
+    return re.sub(r"[^a-z0-9]+", " ", base).strip()
+
+
+def _format_preview_cell(val: Any, num_fmt: str | None) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "TRUE" if val else "FALSE"
+    if isinstance(val, (int, float)):
+        fmt = num_fmt or ""
+        if "%" in fmt:
+            pct = float(val) * 100.0
+            if abs(pct - round(pct)) < 1e-6:
+                return f"{int(round(pct))}%"
+            return f"{pct:.1f}%"
+        if isinstance(val, float) and val.is_integer():
+            return str(int(val))
+        return f"{val:g}"
+    if hasattr(val, "strftime"):
+        try:
+            return val.strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return str(val)
+
+
+def _unique_table_headers(headers: list[str]) -> list[str]:
+    """Garantisce intestazioni non vuote e univoche (case-insensitive) richieste dalle Tabelle Excel."""
+    seen: dict[str, int] = {}
+    out: list[str] = []
+    for idx, raw_h in enumerate(headers, 1):
+        base = _clean_excel_val((raw_h or "").strip()) or f"Colonna_{idx}"
+        key = base.casefold()
+        if key not in seen:
+            seen[key] = 1
+            out.append(base)
+        else:
+            seen[key] += 1
+            candidate = f"{base}_{seen[key]}"
+            while candidate.casefold() in seen:
+                seen[key] += 1
+                candidate = f"{base}_{seen[key]}"
+            seen[candidate.casefold()] = 1
+            out.append(candidate)
+    return out
+
+
+def reassociate_sap_codes_in_excel(
+    excel_bytes: bytes,
+    materials: list[MaterialRecord],
+    companies: list[CompanyDatasetSummary],
+    priority_order: list[str],
+    desc_col: int = 3,
+    multi_mode: str = "smart",
+) -> dict[str, Any]:
+    """
+    Legge un file Excel arricchito (es. con Descrizione Fornitore e % combaciamento),
+    riassocia il Codice Materiale SAP in base alla descrizione nella colonna `desc_col`
+    (predefinito: Colonna C = 3, affinata con Nome Fornitore in A e Codice Mat. Fornitore in B),
+    e prepara le righe con la nuova colonna `Codice Materiale SAP` inserita subito DAVANTI a `desc_col`.
+    """
+    wb = openpyxl.load_workbook(io.BytesIO(excel_bytes), read_only=True, data_only=True)
+    try:
+        sheet_name = wb.sheetnames[0]
+        ws = wb[sheet_name]
+        headers: list[str] = []
+        raw_rows: list[tuple[list[Any], list[str]]] = []
+
+        for row in ws.iter_rows():
+            vals = [c.value for c in row]
+            fmts = [c.number_format or "General" for c in row]
+            if not any(v is not None and str(v).strip() != "" for v in vals):
+                continue
+            if not headers:
+                headers = [_cell_to_text(v) for v in vals]
+                continue
+            raw_rows.append((vals, fmts))
+    finally:
+        wb.close()
+
+    if not headers:
+        raise ValueError("Il file Excel caricato è vuoto o non contiene intestazioni.")
+
+    max_row_cols = max((len(v) for v, _ in raw_rows), default=len(headers))
+    num_cols = max(len(headers), max_row_cols)
+    if len(headers) < num_cols:
+        headers.extend(f"Colonna_{i}" for i in range(len(headers) + 1, num_cols + 1))
+
+    if desc_col < 1 or desc_col > num_cols:
+        raise ValueError(
+            f"La colonna descrizione selezionata (colonna {get_column_letter(max(1, desc_col))}) "
+            f"non esiste nel file (il file ha {num_cols} colonne)."
+        )
+
+    # Sort loaded SAP materials deterministically by prefix priority then Materiale code
+    company_priorities = {c.id: c.priority for c in companies}
+    sorted_materials = sorted(
+        materials,
+        key=lambda m: (
+            get_prefix_priority_rank(m, priority_order, company_priorities)[0],
+            get_prefix_priority_rank(m, priority_order, company_priorities)[1],
+            m.materiale.strip().upper(),
+        ),
+    )
+
+    def _add_unique(idx_map: dict[Any, list[str]], key: Any, mat_code: str) -> None:
+        bucket = idx_map.setdefault(key, [])
+        if mat_code not in bucket:
+            bucket.append(mat_code)
+
+    idx_sup_code_desc: dict[tuple[str, str, str], list[str]] = {}
+    idx_sup_desc: dict[tuple[str, str], list[str]] = {}
+    idx_code_desc: dict[tuple[str, str], list[str]] = {}
+    idx_desc: dict[str, list[str]] = {}
+    idx_desc_alnum: dict[str, list[str]] = {}
+
+    for m in sorted_materials:
+        mat_code = (m.materiale or "").strip()
+        if not mat_code:
+            continue
+        desc_norm = _norm_match_text(m.descr_materiale)
+        desc_alnum = _norm_alnum_text(m.descr_materiale)
+        if desc_norm:
+            _add_unique(idx_desc, desc_norm, mat_code)
+        if desc_alnum:
+            _add_unique(idx_desc_alnum, desc_alnum, mat_code)
+
+        for rec in m.info_records:
+            sup_name = (rec.fornitore_name or rec.fornitore_raw or rec.fornitore_code or "").strip()
+            sup_code = (rec.codice_mat_fornitore_raw or "").strip()
+            sup_norm = _norm_match_text(sup_name)
+            code_norm = _norm_match_text(sup_code)
+            if desc_norm:
+                if sup_norm and code_norm:
+                    _add_unique(idx_sup_code_desc, (sup_norm, code_norm, desc_norm), mat_code)
+                if sup_norm:
+                    _add_unique(idx_sup_desc, (sup_norm, desc_norm), mat_code)
+                if code_norm:
+                    _add_unique(idx_code_desc, (code_norm, desc_norm), mat_code)
+
+    insert_idx = desc_col - 1  # Insert right BEFORE desc_col (e.g. desc_col=3 -> index 2 = Col C)
+    use_ab_context = desc_col >= 3
+
+    # Pass 1: resolve candidate SAP codes for every row and count occurrences per key
+    prelim: list[dict[str, Any]] = []
+    key_occurrences: Counter[Any] = Counter()
+
+    for vals, fmts in raw_rows:
+        padded_vals = list(vals) + [None] * max(0, num_cols - len(vals))
+        padded_fmts = list(fmts) + ["General"] * max(0, num_cols - len(fmts))
+        padded_vals = padded_vals[:num_cols]
+        padded_fmts = padded_fmts[:num_cols]
+
+        desc_val = padded_vals[insert_idx]
+        desc_norm = _norm_match_text(desc_val)
+        desc_alnum = _norm_alnum_text(desc_val)
+        sup_norm = _norm_match_text(padded_vals[0]) if use_ab_context else ""
+        code_norm = _norm_match_text(padded_vals[1]) if use_ab_context else ""
+
+        candidates: list[str] = []
+        match_source = "non_trovato"
+        disambig_key: Any = None
+
+        if desc_norm:
+            if sup_norm and code_norm and (sup_norm, code_norm, desc_norm) in idx_sup_code_desc:
+                disambig_key = ("scd", sup_norm, code_norm, desc_norm)
+                candidates = idx_sup_code_desc[(sup_norm, code_norm, desc_norm)]
+                match_source = "fornitore_codice_descrizione"
+            elif sup_norm and (sup_norm, desc_norm) in idx_sup_desc:
+                disambig_key = ("sd", sup_norm, desc_norm)
+                candidates = idx_sup_desc[(sup_norm, desc_norm)]
+                match_source = "fornitore_descrizione"
+            elif code_norm and (code_norm, desc_norm) in idx_code_desc:
+                disambig_key = ("cd", code_norm, desc_norm)
+                candidates = idx_code_desc[(code_norm, desc_norm)]
+                match_source = "codice_descrizione"
+            elif desc_norm in idx_desc:
+                disambig_key = ("d", desc_norm)
+                candidates = idx_desc[desc_norm]
+                match_source = "descrizione"
+            elif desc_alnum and desc_alnum in idx_desc_alnum:
+                disambig_key = ("da", desc_alnum)
+                candidates = idx_desc_alnum[desc_alnum]
+                match_source = "descrizione_normalizzata"
+
+        if disambig_key is not None:
+            key_occurrences[disambig_key] += 1
+
+        prelim.append({
+            "orig_vals": padded_vals,
+            "orig_fmts": padded_fmts,
+            "candidates": candidates,
+            "match_source": match_source,
+            "disambig_key": disambig_key,
+        })
+
+    # Pass 2: assign final SAP code respecting multi_mode ('smart' | 'all' | 'first_priority')
+    key_cursor: Counter[Any] = Counter()
+    output_headers = headers[:insert_idx] + ["Codice Materiale SAP"] + headers[insert_idx:]
+    output_rows: list[dict[str, Any]] = []
+    counts = {"total": len(prelim), "matched": 0, "multi": 0, "unmatched": 0}
+
+    for item in prelim:
+        cands: list[str] = item["candidates"]
+        dkey = item["disambig_key"]
+
+        if not cands:
+            sap_code = ""
+            status = "unmatched"
+        elif len(cands) == 1:
+            sap_code = cands[0]
+            status = "matched"
+        else:
+            if multi_mode == "first_priority":
+                sap_code = cands[0]
+                status = "matched"
+            elif multi_mode == "all":
+                sap_code = " | ".join(cands)
+                status = "multi"
+            else:
+                # Smart mode: if file has the exact same number of rows for this key as matching SAP codes,
+                # assign them 1-to-1 in priority order; otherwise list all codes separated by ' | '.
+                if dkey is not None and key_occurrences[dkey] == len(cands):
+                    pos = key_cursor[dkey]
+                    key_cursor[dkey] += 1
+                    sap_code = cands[pos]
+                    status = "matched"
+                else:
+                    sap_code = " | ".join(cands)
+                    status = "multi"
+
+        counts[status] += 1
+
+        out_vals = item["orig_vals"][:insert_idx] + [sap_code] + item["orig_vals"][insert_idx:]
+        out_fmts = item["orig_fmts"][:insert_idx] + ["General"] + item["orig_fmts"][insert_idx:]
+        preview_vals = [_format_preview_cell(v, f) for v, f in zip(out_vals, out_fmts)]
+
+        output_rows.append({
+            "values": out_vals,
+            "formats": out_fmts,
+            "preview_values": preview_vals,
+            "sap_code": sap_code,
+            "match_status": status,
+            "match_source": item["match_source"],
+            "candidates_count": len(cands),
+        })
+
+    return {
+        "sheet_name": sheet_name,
+        "desc_col": desc_col,
+        "insert_idx": insert_idx,
+        "orig_headers": headers,
+        "output_headers": output_headers,
+        "counts": counts,
+        "rows": output_rows,
+    }
+
+
+def build_reassociated_workbook(result: dict[str, Any]) -> bytes:
+    """
+    Genera il workbook Excel (.xlsx) finale in modalità streaming (write_only=True)
+    con la colonna `Codice Materiale SAP` inserita davanti alla colonna descrizione originale,
+    mantenendo tutte le altre colonne e i formati numerici/percentuali del file caricato.
+    """
+    wb = openpyxl.Workbook(write_only=True)
+    _register_styles(wb)
+
+    raw_title = (result.get("sheet_name") or "Elenco_Con_Codice_SAP").strip()
+    safe_title = re.sub(r"[:\\/?*\[\]]", "_", raw_title)[:31] or "Elenco_Con_Codice_SAP"
+    ws = wb.create_sheet(safe_title)
+    ws.freeze_panes = "A2"
+
+    insert_idx: int = int(result["insert_idx"])
+    headers = _unique_table_headers(list(result["output_headers"]))
+    total_cols = len(headers)
+
+    widths: list[int] = []
+    for i, h in enumerate(headers):
+        hl = h.lower()
+        if i == insert_idx:
+            widths.append(24)
+        elif "descr" in hl:
+            widths.append(48)
+        elif "fornitore" in hl and "cod" not in hl:
+            widths.append(36)
+        elif "cod" in hl:
+            widths.append(26)
+        elif "%" in hl or "perc" in hl or "combac" in hl or "match" in hl:
+            widths.append(18)
+        else:
+            widths.append(22)
+    _set_col_widths(ws, widths)
+    _append_header_row(ws, headers)
+
+    row_count = 1
+    for r in result["rows"]:
+        vals = r["values"]
+        fmts = r["formats"]
+        status = r["match_status"]
+        sap_style = (
+            "s_green" if status == "matched"
+            else ("s_orange" if status == "multi" else "s_red")
+        )
+        row_cells = []
+        for idx, (val, num_fmt) in enumerate(zip(vals, fmts)):
+            if idx == insert_idx:
+                c = _cell(ws, val, sap_style)
+            else:
+                c = _cell(ws, val, "s_border")
+                if num_fmt and num_fmt != "General":
+                    c.number_format = num_fmt
+            row_cells.append(c)
+        ws.append(row_cells)
+        row_count += 1
+
+    last_col_letter = get_column_letter(total_cols)
+    if row_count >= 2:
+        table_ref = f"A1:{last_col_letter}{row_count}"
+        excel_table = Table(displayName="ElencoConCodiceSAP", ref=table_ref)
+        excel_table.tableColumns = [
+            TableColumn(id=i, name=h) for i, h in enumerate(headers, 1)
+        ]
+        excel_table.autoFilter = AutoFilter(ref=table_ref)
+        excel_table.tableStyleInfo = TableStyleInfo(
+            name="TableStyleLight1",
+            showFirstColumn=False,
+            showLastColumn=False,
+            showRowStripes=True,
+            showColumnStripes=False,
+        )
+        ws.add_table(excel_table)
+    else:
+        ws.auto_filter.ref = f"A1:{last_col_letter}1"
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
 
