@@ -741,7 +741,7 @@ async def export_excel(
 async def get_supplier_catalog(
     scope: str = "all",
     only_with_supplier_code: bool = False,
-    deduplicate: bool = True,
+    deduplicate: bool = False,
     company_id: Optional[str] = None,
     supplier: Optional[str] = None,
     q: Optional[str] = None,
@@ -797,7 +797,7 @@ async def get_supplier_catalog(
 async def export_supplier_catalog_excel(
     scope: str = "all",
     only_with_supplier_code: bool = False,
-    deduplicate: bool = True,
+    deduplicate: bool = False,
     company_id: Optional[str] = None,
     supplier: Optional[str] = None,
     q: Optional[str] = None,

@@ -383,21 +383,29 @@ def test_supplier_catalog_preview_and_excel_export() -> None:
         "auto_approve_math": True,
     })
 
-    # 1. Preview all supplier rows (deduplicated by default)
+    # 1. Default preview preserves ALL variants and repeated occurrences (deduplicate=False)
     r_prev = client.get("/api/supplier-catalog")
     assert r_prev.status_code == 200
     prev = r_prev.json()
-    assert prev["total_rows"] >= 10
+    assert prev["total_rows"] == 15  # all 15 info records across the 4 demo companies
     assert prev["unique_suppliers"] >= 5
-    assert prev["with_supplier_code"] >= 8
-    assert prev["without_supplier_code"] >= 2
-    assert prev["duplicates_removed"] >= 1  # e.g. VA.PO.RU.SA. 550000037 + 8 LT appears in A. and I
+    assert prev["with_supplier_code"] == 12
+    assert prev["without_supplier_code"] == 3
+    assert prev["duplicates_removed"] == 0
     first_row = prev["rows"][0]
     assert set(first_row.keys()) == {
         "nome_fornitore",
         "codice_materiale_fornitore",
         "nostra_descrizione",
     }
+
+    # Repeated supplier material code keeps ALL variants (e.g. IXP-TC50-PG has 2 variants, 550000037 has 3 rows)
+    r_rep_tc = client.get("/api/supplier-catalog?q=IXP-TC50-PG")
+    assert r_rep_tc.status_code == 200
+    assert len(r_rep_tc.json()["rows"]) == 2
+    r_rep_550 = client.get("/api/supplier-catalog?q=550000037")
+    assert r_rep_550.status_code == 200
+    assert len(r_rep_550.json()["rows"]) == 3
 
     # 2. Only rows with supplier material code
     r_only = client.get("/api/supplier-catalog?only_with_supplier_code=true")
@@ -406,14 +414,14 @@ def test_supplier_catalog_preview_and_excel_export() -> None:
     assert only_data["without_supplier_code"] == 0
     assert all(r["codice_materiale_fornitore"] for r in only_data["rows"])
 
-    # 3. Scope master_remapped uses Master description for approved clones
+    # 3. Scope master_remapped with deduplicate=true collapses approved clones onto Master description
     # In demo data, 11100055000099 ('NIPPLO ESAGONALE 1/2" GAS M/M AISI 316') and
     # W1000550000903 ('NIP. ESAG. G1/2 BSPP M/M 316') form an auto_approved math cluster (IPF-NIP-G12-316).
     r_all_nip = client.get("/api/supplier-catalog?scope=all&q=IPF-NIP-G12-316")
     assert r_all_nip.status_code == 200
     assert len(r_all_nip.json()["rows"]) == 2
 
-    r_master = client.get("/api/supplier-catalog?scope=master_remapped&q=IPF-NIP-G12-316")
+    r_master = client.get("/api/supplier-catalog?scope=master_remapped&deduplicate=true&q=IPF-NIP-G12-316")
     assert r_master.status_code == 200
     m_rows = r_master.json()["rows"]
     assert len(m_rows) == 1
@@ -421,7 +429,7 @@ def test_supplier_catalog_preview_and_excel_export() -> None:
     assert m_rows[0]["codice_materiale_fornitore"] == "IPF-NIP-G12-316"
     assert m_rows[0]["nostra_descrizione"] == 'NIPPLO ESAGONALE 1/2" GAS M/M AISI 316'
 
-    # 4. Export full supplier catalog Excel
+    # 4. Export full supplier catalog Excel (all variants preserved)
     r_xlsx = client.get("/api/export/supplier-catalog")
     assert r_xlsx.status_code == 200
     assert "Elenco_Fornitori_Codici_Descrizioni.xlsx" in r_xlsx.headers.get("content-disposition", "")
@@ -437,7 +445,7 @@ def test_supplier_catalog_preview_and_excel_export() -> None:
     ]
     assert ws.max_row == prev["total_rows"] + 1
 
-    # 5. Export filtered supplier catalog Excel (only with code + single supplier)
+    # 5. Export filtered supplier catalog Excel (default keeps both occurrences of 550000037 for VA.PO.RU.SA.)
     r_xlsx_f = client.get(
         "/api/export/supplier-catalog?only_with_supplier_code=true&supplier=VA.PO.RU.SA.+Spa"
     )
@@ -445,10 +453,18 @@ def test_supplier_catalog_preview_and_excel_export() -> None:
     assert "Filtrato" in r_xlsx_f.headers.get("content-disposition", "")
     wb_f = openpyxl.load_workbook(io.BytesIO(r_xlsx_f.content))
     ws_f = wb_f["Elenco_Fornitori_Materiali"]
-    assert ws_f.max_row == 2  # Header + 1 deduplicated row (550000037)
+    assert ws_f.max_row == 3  # Header + 2 rows (A. and I)
     assert ws_f["A2"].value == "VA.PO.RU.SA. Spa"
     assert ws_f["B2"].value == "550000037"
     assert ws_f["C2"].value == "SERBATOIO VASO ESPANSIONE 8 LT"
+
+    # Explicit deduplicate=true merges exact identical rows while preserving distinct variants
+    r_xlsx_dedup = client.get(
+        "/api/export/supplier-catalog?only_with_supplier_code=true&supplier=VA.PO.RU.SA.+Spa&deduplicate=true"
+    )
+    assert r_xlsx_dedup.status_code == 200
+    wb_dedup = openpyxl.load_workbook(io.BytesIO(r_xlsx_dedup.content))
+    assert wb_dedup["Elenco_Fornitori_Materiali"].max_row == 2
 
     # 6. Export with 0 matching rows succeeds cleanly with header only
     r_xlsx_zero = client.get("/api/export/supplier-catalog?q=FORNITORE_INESISTENTE_XYZ")

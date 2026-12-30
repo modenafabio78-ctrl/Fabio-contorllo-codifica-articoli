@@ -668,7 +668,7 @@ def build_supplier_catalog_rows(
     clusters: list[DuplicateCluster],
     scope: str = "all",
     only_with_supplier_code: bool = False,
-    deduplicate: bool = True,
+    deduplicate: bool = False,
     company_id: str | None = None,
     supplier: str | None = None,
     q: str | None = None,

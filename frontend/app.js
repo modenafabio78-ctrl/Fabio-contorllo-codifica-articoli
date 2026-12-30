@@ -1385,7 +1385,7 @@
       $("supSortBy").value = "supplier";
       $("supSearch").value = "";
       $("supOnlyWithCode").checked = false;
-      $("supDeduplicate").checked = true;
+      $("supDeduplicate").checked = false;
       loadSupplierCatalog(true);
     });
     $("btnSupPrev").addEventListener("click", () => {

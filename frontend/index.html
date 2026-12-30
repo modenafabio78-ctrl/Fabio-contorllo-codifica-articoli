@@ -825,8 +825,8 @@
             Solo righe con <code>Codice Materiale Fornitore</code> valorizzato
           </label>
           <label class="checkbox-inline">
-            <input id="supDeduplicate" type="checkbox" checked />
-            Rimuovi righe duplicate identiche
+            <input id="supDeduplicate" type="checkbox" />
+            Accorpa righe 100% identiche (lascia deselezionato per mantenere tutte le varianti e ripetizioni)
           </label>
           <span id="supDedupNote" class="help"></span>
         </div>
@@ -859,7 +859,7 @@
       </div>
 
       <div class="wiz-footer">
-        <span class="help">Il foglio Excel esportato conterrà esattamente le 3 colonne: <strong>Nome Fornitore</strong>, <strong>Codice Materiale Fornitore</strong> e <strong>Nostra Descrizione</strong>.</span>
+        <span class="help">Il foglio Excel esportato conterrà tutte le varianti sulle 3 colonne: <strong>Nome Fornitore</strong>, <strong>Codice Materiale Fornitore</strong> e <strong>Nostra Descrizione</strong>.</span>
         <div class="btn-row">
           <button type="button" id="btnCloseSupplierModal2" class="btn btn-secondary">Chiudi</button>
           <button type="button" id="btnExportSupplierCatalog" class="btn btn-success">
@@ -870,6 +870,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261230a"></script>
+  <script src="/static/app.js?v=20261230b"></script>
 </body>
 </html>
